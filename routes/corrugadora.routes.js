@@ -14,7 +14,7 @@ const asegurarTablasCorrugadora = async () => {
       CREATE TABLE IF NOT EXISTS public.corrugadora_anchos_bobina (
         id SERIAL PRIMARY KEY,
         ancho_mm INTEGER UNIQUE NOT NULL,
-        activo BOOLEAN DEFAULT TRUE,
+        activo BOOLEAN DEFAULT TRUE,   
         observacion VARCHAR(120)
       );
     `);
@@ -658,7 +658,7 @@ router.get('/contexto', async (req, res) => {
     const [resAnchos, resClaves, resPapeles, resPendCorr, resProgramas, resRecetas] = await Promise.all([
       db.query('SELECT * FROM public.corrugadora_anchos_bobina ORDER BY ancho_mm ASC'),
       db.query('SELECT * FROM public.corrugadora_claves_material ORDER BY clave ASC'),
-      db.query('SELECT * FROM public.corrugadora_stock_papeles WHERE stock_kg > 0 ORDER BY tipo_papel ASC, gramaje ASC'),
+      db.query('SELECT * FROM public.corrugadora_stock_papeles ORDER BY (CASE WHEN stock_kg > 0 THEN 0 ELSE 1 END), tipo_papel ASC, gramaje ASC'),
       db.query('SELECT * FROM public.corrugadora_pendientes WHERE pendiente > 0 ORDER BY fecha_entrega ASC NULLS LAST, numero_orden ASC'),
       db.query('SELECT * FROM public.corrugadora_programas ORDER BY id DESC LIMIT 40'),
       db.query(`
@@ -1268,9 +1268,8 @@ router.put('/programas/:id/estado', async (req, res) => {
           if (resPap.rows.length > 0) {
             const filaPap = resPap.rows[0];
             const stockAnt = Number(filaPap.stock_kg) || 0;
-            const stockNuevo = Math.max(0, Number((stockAnt - kgConsumidos).toFixed(2)));
+            const stockNuevo = Number((stockAnt - kgConsumidos).toFixed(2)); // Permite saldo negativo temporal
 
-            // Actualiza únicamente esa fila exacta (sin pisar otros anchos del mismo código)
             await db.query(
               'UPDATE public.corrugadora_stock_papeles SET stock_kg = $1, actualizado_en = NOW() WHERE ctid = $2',
               [stockNuevo, filaPap.ctid]
@@ -1287,7 +1286,33 @@ router.put('/programas/:id/estado', async (req, res) => {
                 stockAnt,
                 stockNuevo,
                 prog.codigo_tirada,
-                `Consumo automático (${puesto.toUpperCase()} · Onda ${ondaProg} ×${factorOnda} · ${mtsReales} mts · Bobina ${anchoBobina}mm)`
+                `Consumo automático (${puesto.toUpperCase()} · Onda ${ondaProg} ×${factorOnda} · ${mtsReales} mts · Bobina ${anchoBobina}mm)${stockNuevo < 0 ? ' [SALDO NEGATIVO TEMPORAL]' : ''}`
+              ]
+            );
+          } else {
+            // Si el papel se corrió en tránsito y aún no existía en stock, lo crea con saldo negativo
+            const stockNuevo = Number((-kgConsumidos).toFixed(2));
+            await db.query(
+              `INSERT INTO public.corrugadora_stock_papeles
+                 (codigo, nombre, tipo_papel, gramaje, stock_kg, ancho_mm, cantidad_bobinas, actualizado_en)
+               VALUES ($1, $2, 'EN TRANSITO', $3, $4, $5, 0, NOW())
+               ON CONFLICT (codigo, ancho_mm) DO UPDATE SET
+                 stock_kg = public.corrugadora_stock_papeles.stock_kg - $6,
+                 actualizado_en = NOW()`,
+              [infoPapel.codigo, infoPapel.nombre || `${infoPapel.codigo} (En tránsito)`, gramaje, stockNuevo, anchoBobina, kgConsumidos]
+            );
+
+            await db.query(
+              `INSERT INTO public.corrugadora_movimientos_papel
+                 (codigo_papel, nombre_papel, tipo_movimiento, cantidad_kg, stock_anterior_kg, stock_nuevo_kg, codigo_tirada, observacion)
+               VALUES ($1, $2, 'CONSUMO_CORRUGADORA', $3, 0, $4, $5, $6)`,
+              [
+                infoPapel.codigo,
+                infoPapel.nombre || '',
+                -kgConsumidos,
+                stockNuevo,
+                prog.codigo_tirada,
+                `Consumo en tránsito (${puesto.toUpperCase()} · Onda ${ondaProg} ×${factorOnda} · ${mtsReales} mts · Bobina ${anchoBobina}mm) [PENDIENTE DE CARGA]`
               ]
             );
           }
@@ -1429,6 +1454,27 @@ router.post('/stock-papeles/movimiento', async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ error: 'Error registrando movimiento: ' + error.message });
+  }
+});
+
+// Registrar papel en tránsito (0 kg) para poder programar antes de que Depósito cargue el ingreso
+router.post('/stock-papeles/transito', async (req, res) => {
+  const { codigo, nombre = '', gramaje = 125, ancho_mm = 0, tipo_papel = 'EN TRANSITO' } = req.body;
+  const codLimpio = String(codigo || '').trim().toUpperCase();
+  if (!codLimpio) return res.status(400).json({ error: 'Ingresá un código de papel válido.' });
+
+  try {
+    const ins = await db.query(
+      `INSERT INTO public.corrugadora_stock_papeles
+         (codigo, nombre, tipo_papel, gramaje, stock_kg, ancho_mm, cantidad_bobinas, actualizado_en)
+       VALUES ($1, $2, $3, $4, 0, $5, 0, NOW())
+       ON CONFLICT (codigo, ancho_mm) DO UPDATE SET actualizado_en = NOW()
+       RETURNING *`,
+      [codLimpio, nombre || `${codLimpio} (En tránsito)`, tipo_papel, Number(gramaje) || 125, Number(ancho_mm) || 0]
+    );
+    res.json({ status: 'ok', papel: ins.rows[0], mensaje: `Papel ${codLimpio} habilitado en tránsito (0 kg).` });
+  } catch (error) {
+    res.status(500).json({ error: 'Error creando papel en tránsito: ' + error.message });
   }
 });
 
