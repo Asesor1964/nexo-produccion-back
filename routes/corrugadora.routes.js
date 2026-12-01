@@ -212,7 +212,7 @@ const parseFechaISO = (fechaStr) => {
     const iso = `${anio}-${mes}-${dia}`;
     return isNaN(Date.parse(iso)) ? null : iso;
   }
-  return null;
+  return null;               
 };
 
 // Busca la receta exacta (ej. "TMZ390 RH") y si no existe, busca por código base ("TMZ390")
@@ -225,12 +225,24 @@ const buscarRecetaPorClave = (clavesMap, claveStr) => {
 };
 
 // Calcula el gramaje efectivo por m² de plancha (incluyendo factor de acanalado ~1.38 en ondas)
+const obtenerFactorOnda = (ondaStr, puesto = 'onda_1') => {
+  const o = String(ondaStr || 'C').trim().toUpperCase();
+  if (o === 'E') return 1.27;
+  if (o === 'B') return 1.36;
+  if (o === 'CB' || o === 'BC') {
+    if (puesto === 'onda_2' || puesto === 'onda_refuerzo') return 1.36;
+    return 1.42;
+  }
+  return 1.42; // Onda C por defecto
+};
+
 const calcularGramajeEfectivoClave = (claveObj) => {
   if (!claveObj) return 420;
+  const onda = claveObj.onda || (claveObj.es_doble_onda ? 'CB' : 'C');
   const le = Number(claveObj.liner_ext_gramaje) || 0;
-  const o1 = (Number(claveObj.onda1_gramaje) || 0) * 1.38;
+  const o1 = (Number(claveObj.onda1_gramaje) || 0) * obtenerFactorOnda(onda, 'onda_1');
   const li = Number(claveObj.liner_int_gramaje) || 0;
-  const o2 = (Number(claveObj.onda2_gramaje) || 0) * 1.38;
+  const o2 = (Number(claveObj.onda2_gramaje) || 0) * obtenerFactorOnda(onda, 'onda_2');
   const ent = Number(claveObj.entretapa_gramaje) || 0;
   const suma = le + o1 + li + o2 + ent;
   return suma > 0 ? suma : (Number(claveObj.gramaje_total_teorico) || 420);
@@ -293,7 +305,13 @@ router.post('/importar-claves', async (req, res) => {
            gramaje_total_teorico = EXCLUDED.gramaje_total_teorico`,
         [
           clave,
-          esDoble ? 'CB' : (clave.includes('B') ? 'B' : 'C'),
+          (() => {
+            if (esDoble) return 'CB';
+            const base = clave.split(/\s+/)[0];
+            if (base.includes('E')) return 'E';
+            if (base.includes('B')) return 'B';
+            return 'C';
+          })(),
           esDoble,
           c.liner_ext_ideal || '', Number(c.liner_ext_gramaje) || 0, Number(c.liner_ext_rct) || 0,
           c.medium_ideal || '', Number(c.onda1_gramaje) || 0, Number(c.onda1_cct) || 0,
@@ -1081,7 +1099,7 @@ router.post('/aprobar-tirada', async (req, res) => {
            WHERE numero_orden = $1`,
           [numOrd]
         ).catch(() => {});
-      }
+      }                    
     }
 
     res.json({
@@ -1222,29 +1240,40 @@ router.put('/programas/:id/estado', async (req, res) => {
       // 🔄 Descuento automático de stock físico por cada portabobina asignado
       const prog = updProg.rows[0];
       if (prog && prog.portabobinas_asignados && mtsReales > 0) {
-        const anchoM = (Number(prog.ancho_bobina_mm) || 0) / 1000;
+        const anchoBobina = Number(prog.ancho_bobina_mm) || 0;
+        const anchoM = anchoBobina / 1000;
         const asignados = prog.portabobinas_asignados;
+        const claveBase = String(prog.clave_material || '').split(/\s+/)[0].toUpperCase();
+        const ondaProg = claveBase.includes('Z') ? 'CB' : claveBase.includes('E') ? 'E' : claveBase.includes('B') ? 'B' : 'C';
 
         for (const [puesto, infoPapel] of Object.entries(asignados)) {
           if (!infoPapel || !infoPapel.codigo) continue;
-          const esOnda = puesto === 'onda_1' || puesto === 'onda_2';
-          const factorOnda = esOnda ? 1.38 : 1;
+          const esOnda = puesto === 'onda_1' || puesto === 'onda_2' || puesto === 'onda_refuerzo';
+          const factorOnda = esOnda ? obtenerFactorOnda(ondaProg, puesto) : 1;
           const gramaje = Number(infoPapel.gramaje) || 125;
           const kgConsumidos = Number((anchoM * mtsReales * (gramaje / 1000) * factorOnda).toFixed(2));
 
           if (kgConsumidos <= 0) continue;
 
+          // Busca primero el formato exacto de la corrida; si no existe, toma el de mayor stock
           const resPap = await db.query(
-            'SELECT codigo, nombre, stock_kg FROM public.corrugadora_stock_papeles WHERE codigo = $1',
-            [infoPapel.codigo]
+            `SELECT ctid, codigo, nombre, stock_kg, ancho_mm
+             FROM public.corrugadora_stock_papeles
+             WHERE codigo = $1
+             ORDER BY CASE WHEN COALESCE(ancho_mm, 0) = $2 THEN 0 ELSE 1 END, stock_kg DESC
+             LIMIT 1`,
+            [infoPapel.codigo, anchoBobina]
           );
+
           if (resPap.rows.length > 0) {
-            const stockAnt = Number(resPap.rows[0].stock_kg) || 0;
+            const filaPap = resPap.rows[0];
+            const stockAnt = Number(filaPap.stock_kg) || 0;
             const stockNuevo = Math.max(0, Number((stockAnt - kgConsumidos).toFixed(2)));
 
+            // Actualiza únicamente esa fila exacta (sin pisar otros anchos del mismo código)
             await db.query(
-              'UPDATE public.corrugadora_stock_papeles SET stock_kg = $1, actualizado_en = NOW() WHERE codigo = $2',
-              [stockNuevo, infoPapel.codigo]
+              'UPDATE public.corrugadora_stock_papeles SET stock_kg = $1, actualizado_en = NOW() WHERE ctid = $2',
+              [stockNuevo, filaPap.ctid]
             );
 
             await db.query(
@@ -1253,12 +1282,12 @@ router.put('/programas/:id/estado', async (req, res) => {
                VALUES ($1, $2, 'CONSUMO_CORRUGADORA', $3, $4, $5, $6, $7)`,
               [
                 infoPapel.codigo,
-                resPap.rows[0].nombre || infoPapel.nombre || '',
+                filaPap.nombre || infoPapel.nombre || '',
                 -kgConsumidos,
                 stockAnt,
                 stockNuevo,
                 prog.codigo_tirada,
-                `Consumo automático (${puesto.toUpperCase()} · ${mtsReales} mts · Bobina ${prog.ancho_bobina_mm}mm)`
+                `Consumo automático (${puesto.toUpperCase()} · Onda ${ondaProg} ×${factorOnda} · ${mtsReales} mts · Bobina ${anchoBobina}mm)`
               ]
             );
           }
