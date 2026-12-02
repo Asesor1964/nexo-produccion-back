@@ -394,6 +394,94 @@ router.post('/importar-papeles', async (req, res) => {
   }
 });
 
+// Importar Listado de Stock Disponible de Procusto (Reporte_Nomenclatura.csv)
+// Actualiza Catálogo Oficial + Stock por (codigo, ancho_mm) usando la columna Disponible
+router.post('/importar-stock-procusto', async (req, res) => {
+  const { filas = [] } = req.body;
+  if (!Array.isArray(filas) || filas.length === 0) {
+    return res.status(400).json({ error: 'No se recibieron filas válidas del reporte de Procusto.' });
+  }
+
+  const inferirTipoPapel = (codigo, desc) => {
+    const txt = `${codigo || ''} ${desc || ''}`.toUpperCase();
+    if (txt.includes('ENCOLAD') || /^OE\d/.test(codigo)) return 'ONDA ENCOLADO';
+    if (txt.includes('SEMIQUIM') || /^S\d/.test(codigo)) return 'SEMIQUIMICO';
+    if (txt.includes('ONDA') || /^(O|ON)\d/.test(codigo)) return 'ONDA';
+    if (txt.includes('BLANCO') || /^B/.test(codigo)) return 'BLANCO';
+    if (txt.includes('TEST') || /^T\d/.test(codigo)) return 'TEST LINER';
+    if (txt.includes('KRAFT') || /^K/.test(codigo)) return 'KRAFT';
+    if (txt.includes('CARTULINA') || /^C\d/.test(codigo)) return 'CARTULINA';
+    return 'GENERAL';
+  };
+
+  try {
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS public.corrugadora_catalogo_papeles (
+        codigo VARCHAR(60) PRIMARY KEY,
+        nombre TEXT,
+        gramaje NUMERIC DEFAULT 0,
+        tipo_papel VARCHAR(80),
+        fabricante VARCHAR(120),
+        proveedor VARCHAR(120),
+        precio_kg NUMERIC DEFAULT 0,
+        actualizado_en TIMESTAMP DEFAULT NOW()
+      )
+    `);
+
+    const mapaStock = new Map();
+    const mapaCatalogo = new Map();
+
+    for (const f of filas) {
+      const cod = String(f.codigo || '').trim().toUpperCase();
+      const ancho = Math.round(Number(f.ancho_mm) || 0);
+      const gramaje = Number(f.gramaje) || 0;
+      const disponible = Number(f.disponible_kg) || 0;
+      const desc = String(f.descripcion || cod).trim();
+      if (!cod || ancho <= 0) continue;
+
+      const tipo = inferirTipoPapel(cod, desc);
+      mapaCatalogo.set(cod, { codigo: cod, nombre: desc, gramaje, tipo_papel: tipo });
+      mapaStock.set(`${cod}__${ancho}`, { codigo: cod, nombre: desc, ancho_mm: ancho, gramaje, tipo_papel: tipo, stock_kg: disponible });
+    }
+
+    for (const c of mapaCatalogo.values()) {
+      await db.query(
+        `INSERT INTO public.corrugadora_catalogo_papeles
+           (codigo, nombre, gramaje, tipo_papel, actualizado_en)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (codigo) DO UPDATE SET
+           nombre = EXCLUDED.nombre,
+           gramaje = EXCLUDED.gramaje,
+           tipo_papel = EXCLUDED.tipo_papel,
+           actualizado_en = NOW()`,
+        [c.codigo, c.nombre, c.gramaje, c.tipo_papel]
+      );
+    }
+
+    for (const s of mapaStock.values()) {
+      await db.query(
+        `INSERT INTO public.corrugadora_stock_papeles
+           (codigo, nombre, tipo_papel, gramaje, stock_kg, ancho_mm, actualizado_en)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW())
+         ON CONFLICT (codigo, ancho_mm) DO UPDATE SET
+           nombre = EXCLUDED.nombre,
+           tipo_papel = EXCLUDED.tipo_papel,
+           gramaje = EXCLUDED.gramaje,
+           stock_kg = EXCLUDED.stock_kg,
+           actualizado_en = NOW()`,
+        [s.codigo, s.nombre, s.tipo_papel, s.gramaje, s.stock_kg, s.ancho_mm]
+      );
+    }
+
+    res.json({
+      status: 'ok',
+      mensaje: `Procusto importado: ${mapaStock.size} bobinas (código + ancho) actualizadas con stock Disponible y ${mapaCatalogo.size} códigos en Catálogo Oficial.`
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Error importando reporte de Procusto: ' + error.message });
+  }
+});
+
 // =========================================================================
 // 📥 IMPORTAR MACRO_BOBINAS.csv (Solo PAPEL CARTON, Activas, Ancho >= 1000 mm)
 // =========================================================================
