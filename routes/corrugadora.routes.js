@@ -329,65 +329,68 @@ router.post('/importar-claves', async (req, res) => {
   }
 });
 
-// B) Importar REGISTRO DE PAPELES.csv o Bobinas.csv
+// Importar REGISTRO DE PAPELES.csv exclusivamente al Catálogo Oficial (sin tocar stock por formato)
 router.post('/importar-papeles', async (req, res) => {
   const { papeles = [] } = req.body;
   if (!Array.isArray(papeles) || papeles.length === 0) {
-    return res.status(400).json({ error: 'No se recibieron registros de papeles válidos.' });
+    return res.status(400).json({ error: 'No se recibieron papeles para el catálogo.' });
   }
+
   try {
-    let procesados = 0;
-    let conStock = 0;
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS public.corrugadora_catalogo_papeles (
+        codigo VARCHAR(60) PRIMARY KEY,
+        nombre TEXT,
+        gramaje NUMERIC DEFAULT 0,
+        tipo_papel VARCHAR(80),
+        fabricante VARCHAR(120),
+        proveedor VARCHAR(120),
+        precio_kg NUMERIC DEFAULT 0,
+        actualizado_en TIMESTAMP DEFAULT NOW()
+      )
+    `);
+
+    // Deduplicar por código (REGISTRO DE PAPELES.csv suele traer códigos repetidos)
+    const mapa = new Map();
     for (const p of papeles) {
-      const cod = String(p.codigo || '').trim();
-      if (!cod || cod === '\\--' || cod === '--') continue;
+      const cod = String(p.codigo || '').trim().toUpperCase();
+      if (!cod || cod === '\\--') continue;
+      if (!mapa.has(cod)) mapa.set(cod, { ...p, codigo: cod });
+    }
 
-      const stockKg = Number(p.stock_kg) || 0;
-      if (stockKg > 0) conStock++;
-
+    let cargados = 0;
+    for (const p of mapa.values()) {
       await db.query(
-        `INSERT INTO public.corrugadora_stock_papeles (
-           codigo, nombre, precio_kg, fabricante, proveedor, color, gramaje,
-           tipo_papel, punto_pedido_kg, stock_kg, valor_stock, fsc, actualizado_en
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, NOW())
+        `INSERT INTO public.corrugadora_catalogo_papeles
+           (codigo, nombre, gramaje, tipo_papel, fabricante, proveedor, precio_kg, actualizado_en)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
          ON CONFLICT (codigo) DO UPDATE SET
            nombre = EXCLUDED.nombre,
-           precio_kg = EXCLUDED.precio_kg,
-           fabricante = EXCLUDED.fabricante,
-           proveedor = EXCLUDED.proveedor,
-           color = EXCLUDED.color,
            gramaje = EXCLUDED.gramaje,
            tipo_papel = EXCLUDED.tipo_papel,
-           punto_pedido_kg = EXCLUDED.punto_pedido_kg,
-           stock_kg = EXCLUDED.stock_kg,
-           valor_stock = EXCLUDED.valor_stock,
-           fsc = EXCLUDED.fsc,
+           fabricante = EXCLUDED.fabricante,
+           proveedor = EXCLUDED.proveedor,
+           precio_kg = EXCLUDED.precio_kg,
            actualizado_en = NOW()`,
         [
-          cod,
-          p.nombre || '',
-          Number(p.precio_kg) || 0,
-          p.fabricante || '',
-          p.proveedor || '',
-          p.color || '',
+          p.codigo,
+          p.nombre || p.codigo,
           Number(p.gramaje) || 0,
           p.tipo_papel || '',
-          Number(p.punto_pedido_kg) || 0,
-          stockKg,
-          Number(p.valor_stock) || 0,
-          p.fsc || ''
+          p.fabricante || '',
+          p.proveedor || '',
+          Number(p.precio_kg) || 0
         ]
       );
-      procesados++;
+      cargados++;
     }
+
     res.json({
       status: 'ok',
-      procesados,
-      conStock,
-      mensaje: `Stock de papeles actualizado: ${procesados} papeles procesados (${conStock} con stock disponible > 0 kg).`
+      mensaje: `Catálogo Oficial actualizado: ${cargados} códigos únicos cargados (sin modificar el stock físico por bobina).`
     });
   } catch (error) {
-    res.status(500).json({ error: 'Error importando papeles/bobinas: ' + error.message });
+    res.status(500).json({ error: 'Error importando catálogo de papeles: ' + error.message });
   }
 });
 
@@ -655,6 +658,18 @@ const resolverTrazado = (trazMap, ordCodMap, codigoProd, numOrden) => {
 // =========================================================================
 router.get('/contexto', async (req, res) => {
   try {
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS public.corrugadora_catalogo_papeles (
+        codigo VARCHAR(60) PRIMARY KEY,
+        nombre TEXT,
+        gramaje NUMERIC DEFAULT 0,
+        tipo_papel VARCHAR(80),
+        fabricante VARCHAR(120),
+        proveedor VARCHAR(120),
+        precio_kg NUMERIC DEFAULT 0,
+        actualizado_en TIMESTAMP DEFAULT NOW()
+      )
+    `);
     const [resAnchos, resClaves, resPapeles, resPendCorr, resProgramas, resRecetas] = await Promise.all([
       db.query('SELECT * FROM public.corrugadora_anchos_bobina ORDER BY ancho_mm ASC'),
       db.query('SELECT * FROM public.corrugadora_claves_material ORDER BY clave ASC'),
@@ -664,7 +679,9 @@ router.get('/contexto', async (req, res) => {
       db.query(`
         SELECT * FROM public.corrugadora_recetas_formulas
         ORDER BY clave ASC, CASE WHEN formula_tipo = 'ORIGINAL' THEN 0 ELSE 1 END, id ASC
-      `)
+      `),
+      db.query('SELECT * FROM public.corrugadora_catalogo_papeles ORDER BY codigo ASC')
+      
     ]);
 
     const { trazMap, ordCodMap } = await cargarMapaTrazados();
