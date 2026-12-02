@@ -850,14 +850,14 @@ router.put('/claves/:clave', async (req, res) => {
 });
 
 // =========================================================================
-// 5. 🧠 MOTOR DE IA: OPTIMIZADOR CON SLITTER (MÁX 5), GUILLOTINA (MÁX 2) Y CONSUMO KG
+// 5. 🧠 MOTOR DE IA: OPTIMIZADOR CALIBRADO (SLITTER 5 + 6 RETROCESO, GUILLOTINA 2, PIVOTE Y 50m)
 // =========================================================================
 router.post('/optimizar', async (req, res) => {
   const {
     clave_objetivo,
     claves_compatibles = [],
     anchos_disponibles = [],
-    trim_minimo_mm = 15,
+    trim_minimo_mm = 20,
     trim_maximo_pct = 5.5,
     forzar_ancho_bobina = null,
     forzar_orden_id = null,
@@ -945,13 +945,24 @@ router.post('/optimizar', async (req, res) => {
 
     if (forzar_ancho_bobina) bobinas = [Number(forzar_ancho_bobina)];
 
+    // 🎯 Detectar Orden Pivote (la de mayor metros lineales pendientes para armar cascada)
+    const ordenPivote = [...candidatos].sort((a, b) => {
+      const mA = (a.planchas_necesarias * a.largo_mm) / 1000;
+      const mB = (b.planchas_necesarias * b.largo_mm) / 1000;
+      return mB - mA;
+    })[0];
+    const idPivote = ordenPivote ? Number(ordenPivote.numero_orden) : null;
+
+    const redondear50m = (mts) => Math.max(100, Math.round(Number(mts || 0) / 50) * 50);
+
     const pool = candidatos.slice(0, 28);
     const propuestasCrudas = [];
 
     const evaluarCombinacion = (bobina, pistas) => {
-      // 🛑 RESTRICCIÓN 1: Slitter máx. 5 cajas a lo ancho
+      // 🛑 RESTRICCIÓN 1: Slitter máx. 5 directo (6 permitido con alerta de Retroceso de Corte)
       const salidasTotales = pistas.reduce((acc, p) => acc + p.salidas, 0);
-      if (salidasTotales < 1 || salidasTotales > 5) return;
+      if (salidasTotales < 1 || salidasTotales > 6) return;
+      const requiereRetroceso = salidasTotales > 5;
 
       // 🛑 RESTRICCIÓN 2: Guillotina máx. 2 largos diferentes
       const largosUnicos = new Set(pistas.map(p => p.orden.largo_mm));
@@ -962,14 +973,17 @@ router.post('/optimizar', async (req, res) => {
       if (trimMm < Number(trim_minimo_mm)) return;
 
       const trimPct = Number(((trimMm / bobina) * 100).toFixed(2));
-      if (trimPct > Number(trim_maximo_pct)) return;
+      const incluyePivote = Boolean(idPivote && pistas.some(p => Number(p.orden.numero_orden) === idPivote));
+      const topeTrimEfectivo = incluyePivote ? Math.max(Number(trim_maximo_pct), 6.5) : Number(trim_maximo_pct);
+      if (trimPct > topeTrimEfectivo) return;
 
       const metrosPorPista = pistas.map(p => ({
         ...p,
         metros_ideales: Math.ceil((p.orden.planchas_necesarias / p.salidas) * (p.orden.largo_mm / 1000))
       }));
 
-      const metrosCorrida = Math.max(50, Math.min(...metrosPorPista.map(m => m.metros_ideales)));
+      const metrosCrudos = Math.min(...metrosPorPista.map(m => m.metros_ideales));
+      const metrosCorrida = redondear50m(metrosCrudos);
       const consumoEstimadoKg = Math.round((bobina / 1000) * metrosCorrida * (gramajeEfectivoM2 / 1000));
 
       let desbalanceTotalPct = 0;
@@ -995,11 +1009,15 @@ router.post('/optimizar', async (req, res) => {
         };
       });
 
-      const scoreIA = Math.max(
-        10,
-        Math.min(99, Math.round(100 - (trimPct * 12) - ((desbalanceTotalPct / pistas.length) * 0.25) + 5))
-      );
+      // 🧠 Score IA calibrado con reglas reales de planta
+      let scoreBruto = 100 - (trimPct * 11) - ((desbalanceTotalPct / pistas.length) * 0.22);
+      if (bobina === 2050 || bobina === 2150) scoreBruto += 5; // Formatos dominantes (85%)
+      if (incluyePivote) scoreBruto += 6;                      // Continuidad en cascada
+      if (pistas.length === 2) scoreBruto += 3;                // Aprovecha 2 guillotinas
+      if (metrosCorrida >= 1000) scoreBruto += 3;              // Corrida estable
+      if (requiereRetroceso) scoreBruto -= 8;                  // Penalización por 6 salidas (retroceso de corte)
 
+      const scoreIA = Math.max(10, Math.min(99, Math.round(scoreBruto)));
       const firma = `${bobina}|` + detallePistas.map(d => `${d.numero_orden}x${d.salidas}`).sort().join('+');
 
       propuestasCrudas.push({
@@ -1012,6 +1030,9 @@ router.post('/optimizar', async (req, res) => {
         trim_porcentaje: trimPct,
         metros_lineales: metrosCorrida,
         consumo_estimado_kg: consumoEstimadoKg,
+        total_salidas: salidasTotales,
+        requiere_retroceso_corte: requiereRetroceso,
+        incluye_orden_pivote: incluyePivote,
         pistas: detallePistas
       });
     };
@@ -1020,7 +1041,7 @@ router.post('/optimizar', async (req, res) => {
       for (let i = 0; i < pool.length; i++) {
         const ordA = pool[i];
         if (!forzar_orden_id || Number(ordA.numero_orden) === Number(forzar_orden_id)) {
-          for (let sA = 1; sA <= 5; sA++) {
+          for (let sA = 1; sA <= 6; sA++) {
             evaluarCombinacion(bobina, [{ orden: ordA, salidas: sA }]);
           }
         }
@@ -1029,9 +1050,9 @@ router.post('/optimizar', async (req, res) => {
           if (forzar_orden_id && Number(ordA.numero_orden) !== Number(forzar_orden_id) && Number(ordB.numero_orden) !== Number(forzar_orden_id)) {
             continue;
           }
-          for (let sA = 1; sA <= 4; sA++) {
-            for (let sB = 1; sB <= 4; sB++) {
-              if (sA + sB <= 5) {
+          for (let sA = 1; sA <= 5; sA++) {
+            for (let sB = 1; sB <= 5; sB++) {
+              if (sA + sB <= 6) {
                 evaluarCombinacion(bobina, [{ orden: ordA, salidas: sA }, { orden: ordB, salidas: sB }]);
               }
             }
