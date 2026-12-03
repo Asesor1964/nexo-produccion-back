@@ -1224,6 +1224,7 @@ router.post('/plan-completo', async (req, res) => {
         })
       );
       const pivoteDificil = mejorTrimPivoteSolo > 7.0;
+      const bobinaAnterior = tramos.length > 0 ? tramos[tramos.length - 1].ancho_bobina_mm : null;
 
       const buscarMejorTramo = (topeExtra) => {
         let mejor = null;
@@ -1280,12 +1281,17 @@ router.post('/plan-completo', async (req, res) => {
 
             return {
               numero_orden: p.orden.numero_orden,
+              codigo_producto: p.orden.codigo_producto || '',
+              clave_material: p.orden.clave_material || '',
               cliente: p.orden.cliente,
               producto_descripcion: p.orden.producto_descripcion,
               ancho_mm: p.orden.ancho_mm,
               largo_mm: p.orden.largo_mm,
               salidas: p.salidas,
+              ancho_ocupado_mm: p.orden.ancho_mm * p.salidas,
+              planchas_necesarias: p.orden.planchas_originales,
               planchas_tirada: planchasTirada,
+              cumplimiento_pct: pctAcum,
               cumplimiento_acum_pct: pctAcum,
               tope_pct: p.orden.tope_pct
             };
@@ -1296,12 +1302,16 @@ router.post('/plan-completo', async (req, res) => {
           if (fusionaCierre) score += 12;
           if (cierraAlguna > 0) score += 4 * cierraAlguna;
           if (pistas.length === 2) score += 4;
-          if (bobina === 2050 || bobina === 2150) score += 2;
+          if (bobina === 2050 || bobina === 2150) score += 2;    
           if (salidasTot === 6) score -= 8;
+          if (bobinaAnterior && bobina === bobinaAnterior) score += 12; // Mantiene misma bobina
+          if (bobinaAnterior && bobina !== bobinaAnterior && metrosCorrida < 1000) score -= 18; // Evita cambiar bobina por < 1000 mts
+
 
           if (!mejor || score > mejor.score) {
             mejor = {
               tramo: paso,
+              clave_material: pistas[0].orden.clave_material || '',
               score: Math.round(score),
               ancho_bobina_mm: bobina,
               ancho_utilizado_mm: anchoUsado,
