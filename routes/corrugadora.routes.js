@@ -1164,6 +1164,231 @@ router.post('/optimizar', async (req, res) => {
   }
 });
 
+// 🧠 Armar Plan Completo en Cascada (Cierre 100%+ con escala 105% / 110% / 120%)
+router.post('/plan-completo', async (req, res) => {
+  try {
+    const {
+      ordenes = [],
+      bobinas = [2050, 2150],
+      trim_maximo_pct = 5.5,
+      gramaje_m2 = 420
+    } = req.body;
+
+    if (!Array.isArray(ordenes) || ordenes.length === 0) {
+      return res.status(400).json({ error: 'Seleccioná al menos 1 orden para armar el plan completo.' });
+    }
+
+    const bobinasActivas = (Array.isArray(bobinas) && bobinas.length > 0 ? bobinas : [2050, 2150])
+      .map(Number)
+      .filter(b => b >= 1000);
+
+    const getTopeSobreproduccion = (cajas) => {
+      if (cajas >= 5000) return 105;
+      if (cajas >= 2000) return 110;
+      return 120;
+    };
+
+    const redondear50Arriba = (m) => Math.max(50, Math.ceil(m / 50) * 50);
+
+    // Estado vivo de cada pedido seleccionado
+    const saldos = ordenes.map(o => {
+      const planchas = Math.max(1, Number(o.planchas_necesarias || o.pendiente || 0));
+      const cajas = Math.max(1, Number(o.cantidad_cajas || o.cajas || planchas));
+      return {
+        ...o,
+        numero_orden: Number(o.numero_orden),
+        ancho_mm: Number(o.ancho_mm),
+        largo_mm: Number(o.largo_mm),
+        planchas_originales: planchas,
+        cajas_originales: cajas,
+        restante: planchas,
+        producido: 0,
+        tope_pct: getTopeSobreproduccion(cajas)
+      };
+    }).filter(o => o.ancho_mm > 0 && o.largo_mm > 0);
+
+    const tramos = [];
+    const MAX_TRAMOS = 25;
+
+    for (let paso = 1; paso <= MAX_TRAMOS; paso++) {
+      const activos = saldos.filter(s => s.restante > 0);
+      if (activos.length === 0) break;
+
+      // Detectar Orden Pivote (la que más metros lineales pendientes tiene)
+      const pivote = [...activos].sort((a, b) => (b.restante * b.largo_mm) - (a.restante * a.largo_mm))[0];
+      const mejorTrimPivoteSolo = Math.min(
+        ...bobinasActivas.map(b => {
+          const maxSal = Math.min(5, Math.floor((b - 20) / pivote.ancho_mm));
+          if (maxSal < 1) return 99;
+          return ((b - maxSal * pivote.ancho_mm) / b) * 100;
+        })
+      );
+      const pivoteDificil = mejorTrimPivoteSolo > 7.0;
+
+      const buscarMejorTramo = (topeExtra) => {
+        let mejor = null;
+
+        const evaluar = (bobina, pistas) => {
+          const salidasTot = pistas.reduce((s, p) => s + p.salidas, 0);
+          if (salidasTot < 1 || salidasTot > 6) return;
+          const anchoUsado = pistas.reduce((s, p) => s + p.orden.ancho_mm * p.salidas, 0);
+          const trimMm = bobina - anchoUsado;
+          if (trimMm < 20) return;
+
+          const trimPct = Number(((trimMm / bobina) * 100).toFixed(2));
+          const incluyePivote = pistas.some(p => p.orden.numero_orden === pivote.numero_orden);
+
+          const metas = pistas.map(p => ({
+            ...p,
+            metros_req: Math.ceil((p.orden.restante / p.salidas) * (p.orden.largo_mm / 1000))
+          }));
+
+          const metrosMin = redondear50Arriba(Math.min(...metas.map(m => m.metros_req)));
+          const metrosMax = redondear50Arriba(Math.max(...metas.map(m => m.metros_req)));
+
+          // Intentar fusionar cierres si ambas entran dentro de su tope (105/110/120%)
+          let metrosCorrida = metrosMin;
+          let fusionaCierre = false;
+          if (pistas.length === 2 && metrosMax > metrosMin) {
+            const todasDentroTope = metas.every(p => {
+              const prod = Math.floor((metrosMax * 1000) / p.orden.largo_mm) * p.salidas;
+              const pctFinal = ((p.orden.producido + prod) / p.orden.planchas_originales) * 100;
+              return pctFinal <= p.orden.tope_pct;
+            });
+            if (todasDentroTope) {
+              metrosCorrida = metrosMax;
+              fusionaCierre = true;
+            }
+          }
+
+          const topeTrim = topeExtra
+            ? topeExtra
+            : incluyePivote
+              ? (metrosCorrida <= 2000 || pistas.length === 1 ? Math.max(Number(trim_maximo_pct), 8.0) : Math.max(Number(trim_maximo_pct), 6.5))
+              : Number(trim_maximo_pct);
+
+          if (trimPct > topeTrim) return;
+
+          let excesoTope = 0;
+          let cierraAlguna = 0;
+          const detallePistas = metas.map(p => {
+            const planchasTirada = Math.floor((metrosCorrida * 1000) / p.orden.largo_mm) * p.salidas;
+            const totalAcum = p.orden.producido + planchasTirada;
+            const pctAcum = Math.round((totalAcum / p.orden.planchas_originales) * 100);
+            if (pctAcum > p.orden.tope_pct) excesoTope += (pctAcum - p.orden.tope_pct);
+            if (totalAcum >= p.orden.planchas_originales) cierraAlguna += 1;
+
+            return {
+              numero_orden: p.orden.numero_orden,
+              cliente: p.orden.cliente,
+              producto_descripcion: p.orden.producto_descripcion,
+              ancho_mm: p.orden.ancho_mm,
+              largo_mm: p.orden.largo_mm,
+              salidas: p.salidas,
+              planchas_tirada: planchasTirada,
+              cumplimiento_acum_pct: pctAcum,
+              tope_pct: p.orden.tope_pct
+            };
+          });
+
+          let score = 100 - (trimPct * 11) - (excesoTope * 2.5);
+          if (incluyePivote) score += pivoteDificil ? 22 : 10;
+          if (fusionaCierre) score += 12;
+          if (cierraAlguna > 0) score += 4 * cierraAlguna;
+          if (pistas.length === 2) score += 4;
+          if (bobina === 2050 || bobina === 2150) score += 2;
+          if (salidasTot === 6) score -= 8;
+
+          if (!mejor || score > mejor.score) {
+            mejor = {
+              tramo: paso,
+              score: Math.round(score),
+              ancho_bobina_mm: bobina,
+              ancho_utilizado_mm: anchoUsado,
+              trim_mm: trimMm,
+              trim_porcentaje: trimPct,
+              metros_lineales: metrosCorrida,
+              consumo_estimado_kg: Math.round((bobina / 1000) * metrosCorrida * (Number(gramaje_m2) / 1000)),
+              total_salidas: salidasTot,
+              fusiona_cierre: fusionaCierre,
+              incluye_orden_pivote: incluyePivote,
+              pistas: detallePistas
+            };
+          }
+        };
+
+        for (const bobina of bobinasActivas) {
+          // 1 orden
+          for (let i = 0; i < activos.length; i++) {
+            const o1 = activos[i];
+            const maxS1 = Math.min(6, Math.floor((bobina - 20) / o1.ancho_mm));
+            for (let s1 = 1; s1 <= maxS1; s1++) {
+              evaluar(bobina, [{ orden: o1, salidas: s1 }]);
+            }
+          }
+          // 2 órdenes
+          for (let i = 0; i < activos.length; i++) {
+            for (let j = i + 1; j < activos.length; j++) {
+              const o1 = activos[i];
+              const o2 = activos[j];
+              const maxS1 = Math.min(5, Math.floor((bobina - 20 - o2.ancho_mm) / o1.ancho_mm));
+              for (let s1 = 1; s1 <= maxS1; s1++) {
+                const maxS2 = Math.min(6 - s1, Math.floor((bobina - 20 - s1 * o1.ancho_mm) / o2.ancho_mm));
+                for (let s2 = 1; s2 <= maxS2; s2++) {
+                  evaluar(bobina, [{ orden: o1, salidas: s1 }, { orden: o2, salidas: s2 }]);
+                }
+              }
+            }
+          }
+        }
+        return mejor;
+      };
+
+      // Intento normal → si no hay combinación posible, amplía tope para no dejar saldos colgados
+      const elegido = buscarMejorTramo(null) || buscarMejorTramo(12) || buscarMejorTramo(25);
+      if (!elegido) break;
+
+      tramos.push(elegido);
+      for (const p of elegido.pistas) {
+        const ref = saldos.find(s => s.numero_orden === p.numero_orden);
+        if (ref) {
+          ref.producido += p.planchas_tirada;
+          ref.restante = Math.max(0, ref.planchas_originales - ref.producido);
+        }
+      }
+    }
+
+    const totalMetros = tramos.reduce((s, t) => s + t.metros_lineales, 0);
+    const totalM2Bruto = tramos.reduce((s, t) => s + (t.ancho_bobina_mm / 1000) * t.metros_lineales, 0);
+    const totalM2Refile = tramos.reduce((s, t) => s + (t.trim_mm / 1000) * t.metros_lineales, 0);
+    const trimGlobalPct = totalM2Bruto > 0 ? Number(((totalM2Refile / totalM2Bruto) * 100).toFixed(2)) : 0;
+    const totalKg = tramos.reduce((s, t) => s + t.consumo_estimado_kg, 0);
+
+    const resumenPedidos = saldos.map(s => ({
+      numero_orden: s.numero_orden,
+      cliente: s.cliente,
+      planchas_originales: s.planchas_originales,
+      cajas_originales: s.cajas_originales,
+      producido: s.producido,
+      cumplimiento_pct: Math.round((s.producido / s.planchas_originales) * 100),
+      tope_pct: s.tope_pct,
+      cumplido: s.producido >= s.planchas_originales
+    }));
+
+    res.json({
+      status: 'ok',
+      total_tramos: tramos.length,
+      total_metros: totalMetros,
+      total_kg: totalKg,
+      trim_global_pct: trimGlobalPct,
+      tramos,
+      resumen_pedidos: resumenPedidos
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Error armando plan completo: ' + error.message });
+  }
+});
+
 // =========================================================================
 // 6. APROBAR TIRADA
 // =========================================================================
