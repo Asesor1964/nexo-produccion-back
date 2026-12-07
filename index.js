@@ -27,6 +27,7 @@ app.use('/api/cip', cipRoutes);
 app.use('/api/productos', productosRoutes);
 app.use('/api/herramentales', herramentalesRoutes); // 🛠️ Montado en /api/herramentales
 app.use('/api/corrugadora', require('./routes/corrugadora.routes'));
+app.use('/api/corrugadora-sync', require('./routes/corrugadora-sync.routes')); // 📦 Cerebro de Sincronización en Lote
 app.use('/api/pedidos', pedidosRoutes);
 app.use('/api', pedidosRoutes); 
 app.use('/api/scrap', scrapRoutes);
