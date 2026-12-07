@@ -192,11 +192,16 @@ router.post('/sync-bobinas', async (req, res) => {
   try {
     const insertados = await ejecutarConDB(async (client) => {
       const { rows: catRows } = await client.query(
-        'SELECT codigo, nombre, precio_kg FROM corrugadora_catalogo_papeles'
+        'SELECT codigo, nombre, tipo_papel, fabricante, gramaje, precio_kg FROM corrugadora_catalogo_papeles'
       );
+      const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
       const mapaNombreACodigo = new Map();
+      const mapaFirmaACodigo = new Map();
+
       for (const c of catRows) {
-        if (c.nombre) mapaNombreACodigo.set(c.nombre.trim().toLowerCase(), c);
+        if (c.nombre) mapaNombreACodigo.set(norm(c.nombre), c);
+        const firma = `${norm(c.tipo_papel)}__${norm(c.fabricante)}__${Math.round(Number(c.gramaje) || 0)}`;
+        if (!mapaFirmaACodigo.has(firma)) mapaFirmaACodigo.set(firma, c);
       }
 
       const grupos = new Map();
@@ -208,7 +213,8 @@ router.post('/sync-bobinas', async (req, res) => {
 
         const key = `${nombre.toLowerCase()}__${ancho}`;
         if (!grupos.has(key)) {
-          const matchCat = mapaNombreACodigo.get(nombre.toLowerCase());
+          const firmaBob = `${norm(b.tipo_papel)}__${norm(b.fabricante)}__${Math.round(Number(b.gramaje) || 0)}`;
+          const matchCat = mapaNombreACodigo.get(norm(nombre)) || mapaFirmaACodigo.get(firmaBob);
           grupos.set(key, {
             codigo: matchCat?.codigo || nombre.slice(0, 30),
             nombre,
