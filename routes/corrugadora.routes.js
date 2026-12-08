@@ -235,21 +235,77 @@ const buscarRecetaPorClave = (clavesMap, claveStr) => {
   return null;
 };
 
-// Calcula el gramaje efectivo por m² de plancha (incluyendo factor de acanalado ~1.38 en ondas)
+// Deduce la onda real según la 3ra letra de la clave (C, B, E, Z=CB, Y=CE, TSFAZ=SF)
+const deducirOndaPorClave = (claveStr, esDobleFlag = false) => {
+  const full = normalizarClave(claveStr);
+  const base = full.split(/\s+/)[0];
+  if (base === 'TSFAZ' || base.startsWith('TSF')) return 'SF';
+  const letra3 = base.length >= 3 ? base[2] : '';
+  if (letra3 === 'Z') return 'CB';
+  if (letra3 === 'Y') return 'CE';
+  if (letra3 === 'B') return 'B';
+  if (letra3 === 'E') return 'E';
+  if (letra3 === 'C') return 'C';
+  return esDobleFlag ? 'CB' : 'C';
+};
+
+// Desdobla tokens Dual Arch de RECETAS.csv ("OD 220", "OC 110 D", "OC 110 D220", "OD 95/110")
+const desdoblarOndaDualArch = (token) => {
+  const t = String(token || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  if (!t) return { ondaBase: '', ondaRefuerzo: '', esDualArch: false };
+
+  // Ej: "OD 95/110" -> Onda 1: OC 95, Dual Arch: OC 110
+  const mPar = t.match(/^OD\s*(\d{2,3})\s*\/\s*(\d{2,3})$/);
+  if (mPar) {
+    return { ondaBase: `OC ${mPar[1]}`, ondaRefuerzo: `OC ${mPar[2]}`, esDualArch: true };
+  }
+
+  // Ej: "OD 220" -> 2 bobinas de OC 110
+  const mDoble = t.match(/^OD\s*(\d{2,3})$/);
+  if (mDoble) {
+    const mitad = Math.round(Number(mDoble[1]) / 2);
+    return { ondaBase: `OC ${mitad}`, ondaRefuerzo: `OC ${mitad}`, esDualArch: true };
+  }
+
+  // Ej: "OC 110 D" o "OC 110 D220" -> 2 bobinas de OC 110
+  const mSufijoD = t.match(/^([A-Z]+)\s*(\d{2,3})\s*D(?:\d+)?$/);
+  if (mSufijoD) {
+    const baseTok = `${mSufijoD[1]} ${mSufijoD[2]}`;
+    return { ondaBase: baseTok, ondaRefuerzo: baseTok, esDualArch: true };
+  }
+
+  // Normaliza espacio entre letras y números ("B150" -> "B 150", "OE180" -> "OE 180")
+  const norm = t.replace(/^([A-Z]+)(\d)/, '$1 $2');
+  return { ondaBase: norm, ondaRefuerzo: '', esDualArch: false };
+};
+
 const obtenerFactorOnda = (ondaStr, puesto = 'onda_1') => {
   const o = String(ondaStr || 'C').trim().toUpperCase();
   if (o === 'E') return 1.27;
   if (o === 'B') return 1.36;
-  if (o === 'CB' || o === 'BC') {
-    if (puesto === 'onda_2' || puesto === 'onda_refuerzo') return 1.36;
-    return 1.42;
+  if (o === 'CE') {
+    return (puesto === 'onda_2' || puesto === 'onda_refuerzo') ? 1.27 : 1.42;
   }
-  return 1.42; // Onda C por defecto
+  if (o === 'CB' || o === 'BC') {
+    return (puesto === 'onda_2' || puesto === 'onda_refuerzo') ? 1.36 : 1.42;
+  }
+  return 1.42; // Onda C y Simple Faz (SF)
+};
+
+const calcularEctObjetivoClave = (claveObj) => {
+  if (!claveObj) return 0;
+  return (
+    (Number(claveObj.liner_ext_rct) || 0) +
+    (Number(claveObj.onda1_cct) || 0) +
+    (Number(claveObj.liner_int_rct) || 0) +
+    (Number(claveObj.onda2_cct) || 0) +
+    (Number(claveObj.entretapa_rct) || 0)
+  );
 };
 
 const calcularGramajeEfectivoClave = (claveObj) => {
   if (!claveObj) return 420;
-  const onda = claveObj.onda || (claveObj.es_doble_onda ? 'CB' : 'C');
+  const onda = claveObj.onda || deducirOndaPorClave(claveObj.clave, claveObj.es_doble_onda);
   const le = Number(claveObj.liner_ext_gramaje) || 0;
   const o1 = (Number(claveObj.onda1_gramaje) || 0) * obtenerFactorOnda(onda, 'onda_1');
   const li = Number(claveObj.liner_int_gramaje) || 0;
@@ -275,7 +331,12 @@ router.post('/importar-claves', async (req, res) => {
       const clave = normalizarClave(c.clave);
       if (!clave || clave === 'SIN_CLAVE') continue;
 
-      const esDoble = Boolean(c.onda2_ideal || (Number(c.onda2_gramaje) || 0) > 0);
+      const ondaDetectada = deducirOndaPorClave(
+        clave,
+        Boolean(c.onda2_ideal || (Number(c.onda2_gramaje) || 0) > 0)
+      );
+      const esDoble = ondaDetectada === 'CB' || ondaDetectada === 'CE';
+
       const gramajeTotal =
         (Number(c.liner_ext_gramaje) || 0) +
         (Number(c.onda1_gramaje) || 0) +
@@ -316,13 +377,7 @@ router.post('/importar-claves', async (req, res) => {
            gramaje_total_teorico = EXCLUDED.gramaje_total_teorico`,
         [
           clave,
-          (() => {
-            if (esDoble) return 'CB';
-            const base = clave.split(/\s+/)[0];
-            if (base.includes('E')) return 'E';
-            if (base.includes('B')) return 'B';
-            return 'C';
-          })(),
+          ondaDetectada,
           esDoble,
           c.liner_ext_ideal || '', Number(c.liner_ext_gramaje) || 0, Number(c.liner_ext_rct) || 0,
           c.medium_ideal || '', Number(c.onda1_gramaje) || 0, Number(c.onda1_cct) || 0,
@@ -334,7 +389,7 @@ router.post('/importar-claves', async (req, res) => {
       );
       procesadas++;
     }
-    res.json({ status: 'ok', procesadas, mensaje: `Se sincronizaron ${procesadas} claves técnicas (Simple y Doble Onda) con sus RCT/CCT.` });
+    res.json({ status: 'ok', procesadas, mensaje: `Se sincronizaron ${procesadas} claves técnicas (Simple, Simple Faz, Doble Onda CB/CE) con sus RCT/CCT.` });
   } catch (error) {
     res.status(500).json({ error: 'Error importando CLAVES.csv: ' + error.message });
   }
@@ -636,58 +691,131 @@ router.post('/importar-pendientes', async (req, res) => {
   }
 });
 
-// D) Importar RECETAS.csv (Fórmulas Originales y Alternativas por Clave)
+// D) Importar RECETAS.csv (Fórmulas Originales y Alternativas + Desdoble Automático Dual Arch)
 router.post('/importar-recetas', async (req, res) => {
   const { recetas = [] } = req.body;
   if (!Array.isArray(recetas) || recetas.length === 0) {
     return res.status(400).json({ error: 'No se recibieron recetas válidas.' });
   }
 
-  const normalizarPapel = (txt) =>
+  const normalizarLiner = (txt) =>
     String(txt || '')
       .trim()
       .toUpperCase()
-      .replace(/^([A-Z]+)(\d)/, '$1 $2'); // "B150" -> "B 150", "OE180" -> "OE 180"
+      .replace(/\s+/g, ' ')
+      .replace(/^([A-Z]+)(\d)/, '$1 $2');
 
   try {
+    await db.query(`
+      ALTER TABLE public.corrugadora_recetas_formulas
+        ADD COLUMN IF NOT EXISTS es_dual_arch BOOLEAN DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS onda_refuerzo VARCHAR(60) DEFAULT '';
+    `).catch(() => {});
+
     await db.query('TRUNCATE TABLE public.corrugadora_recetas_formulas RESTART IDENTITY');
 
     let procesadas = 0;
+    let dualArchDetectadas = 0;
+    const clavesEnRecetas = new Set();
+
     for (const r of recetas) {
       const clave = normalizarClave(r.clave);
       const tipo = String(r.formula_tipo || '').trim().toUpperCase();
       if (!clave || clave === 'SIN_CLAVE' || clave === 'CLAVES') continue;
       if (tipo !== 'ORIGINAL' && tipo !== 'ALTERNATIVO') continue;
 
-      const p1 = normalizarPapel(r.p1);
-      const p2 = normalizarPapel(r.p2);
-      const p3 = normalizarPapel(r.p3);
-      const p4 = normalizarPapel(r.p4);
-      const p5 = normalizarPapel(r.p5);
-      const esDoble = Boolean(p4 || p5);
+      clavesEnRecetas.add(clave);
+
+      const p1 = normalizarLiner(r.p1);
+      const d2 = desdoblarOndaDualArch(r.p2);
+      const p3Raw = String(r.p3 || '').trim();
+      const p4Raw = String(r.p4 || '').trim();
+      const p5Raw = String(r.p5 || '').trim();
+
+      const esDoble = Boolean(p4Raw || p5Raw);
+      let entretapa = '';
+      let onda2 = '';
+      let linerInt = '';
+      let ondaRefuerzo = d2.ondaRefuerzo;
+      let esDualArch = d2.esDualArch;
+
+      if (esDoble) {
+        entretapa = normalizarLiner(p3Raw);
+        const d4 = desdoblarOndaDualArch(p4Raw);
+        onda2 = d4.ondaBase;
+        if (d4.esDualArch) {
+          esDualArch = true;
+          ondaRefuerzo = d4.ondaRefuerzo;
+        }
+        linerInt = normalizarLiner(p5Raw);
+      } else {
+        linerInt = normalizarLiner(p3Raw);
+      }
+
+      if (esDualArch) dualArchDetectadas++;
 
       await db.query(
         `INSERT INTO public.corrugadora_recetas_formulas (
-           clave, formula_tipo, es_doble_onda, liner_ext, onda_1, entretapa, onda_2, liner_int
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+           clave, formula_tipo, es_doble_onda, es_dual_arch,
+           liner_ext, onda_1, entretapa, onda_2, onda_refuerzo, liner_int
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [
           clave,
           tipo,
           esDoble,
+          esDualArch,
           p1,
-          p2,
-          esDoble ? p3 : '',
-          esDoble ? p4 : '',
-          esDoble ? p5 : p3
+          d2.ondaBase,
+          entretapa,
+          onda2,
+          ondaRefuerzo,
+          linerInt
         ]
       );
       procesadas++;
     }
 
+    // Asegurar que claves de RECETAS.csv (ej: TMC6LI RH, TMY3LI RH) existan en la tabla maestra heredando RCT/CCT de su base
+    for (const clv of clavesEnRecetas) {
+      const base = clv.split(/\s+/)[0];
+      const ondaClv = deducirOndaPorClave(clv);
+      const esDobleClv = ondaClv === 'CB' || ondaClv === 'CE';
+
+      const baseRes = await db.query(
+        'SELECT * FROM public.corrugadora_claves_material WHERE clave = $1 LIMIT 1',
+        [base]
+      );
+      const b = baseRes.rows[0] || {};
+
+      await db.query(
+        `INSERT INTO public.corrugadora_claves_material (
+           clave, onda, es_doble_onda,
+           liner_ext_ideal, liner_ext_gramaje, liner_ext_rct,
+           medium_ideal, onda1_gramaje, onda1_cct,
+           liner_int_ideal, liner_int_gramaje, liner_int_rct,
+           onda2_ideal, onda2_gramaje, onda2_cct,
+           entretapa_ideal, entretapa_gramaje, entretapa_rct,
+           gramaje_total_teorico
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+         ON CONFLICT (clave) DO NOTHING`,
+        [
+          clv,
+          ondaClv,
+          esDobleClv,
+          b.liner_ext_ideal || '', Number(b.liner_ext_gramaje) || 0, Number(b.liner_ext_rct) || 0,
+          b.medium_ideal || '', Number(b.onda1_gramaje) || 0, Number(b.onda1_cct) || 0,
+          b.liner_int_ideal || '', Number(b.liner_int_gramaje) || 0, Number(b.liner_int_rct) || 0,
+          b.onda2_ideal || '', Number(b.onda2_gramaje) || 0, Number(b.onda2_cct) || 0,
+          b.entretapa_ideal || '', Number(b.entretapa_gramaje) || 0, Number(b.entretapa_rct) || 0,
+          Number(b.gramaje_total_teorico) || 0
+        ]
+      );
+    }
+
     res.json({
-      status: 'ok',
+      status: 'ok',                      
       procesadas,
-      mensaje: `Se cargaron ${procesadas} fórmulas (Originales y Alternativas) desde RECETAS.csv.`
+      mensaje: `Se cargaron ${procesadas} fórmulas desde RECETAS.csv (${dualArchDetectadas} con Dual Arch desdobladas automáticamente).`
     });
   } catch (error) {
     res.status(500).json({ error: 'Error importando RECETAS.csv: ' + error.message });
@@ -842,23 +970,33 @@ router.get('/contexto', async (req, res) => {
       });
     }
 
-    // Unimos claves de la tabla maestra + claves detectadas en pendientes (heredando receta base si existe)
+       // Unimos claves de la tabla maestra + claves detectadas en pendientes (heredando receta base si existe)
     const clavesMap = new Map();
     resClaves.rows.forEach(c => clavesMap.set(normalizarClave(c.clave), c));
     pedidosNormalizados.forEach(p => {
       if (p.clave_material && p.clave_material !== 'SIN_CLAVE' && !clavesMap.has(p.clave_material)) {
         const base = buscarRecetaPorClave(clavesMap, p.clave_material);
-        clavesMap.set(p.clave_material, base ? { ...base, clave: p.clave_material } : {
-          clave: p.clave_material,
-          onda: 'C',
-          es_doble_onda: false,
-          liner_ext_ideal: 'Sin receta cargada',
-          medium_ideal: '',
-          liner_int_ideal: '',
-          alternativas_aprobadas: []
-        });
+        const ondaAuto = deducirOndaPorClave(p.clave_material, base?.es_doble_onda);
+        clavesMap.set(
+          p.clave_material,
+          base
+            ? { ...base, clave: p.clave_material }
+            : {
+                clave: p.clave_material,
+                onda: ondaAuto,
+                es_doble_onda: ondaAuto === 'CB' || ondaAuto === 'CE',
+                es_dual_arch: false,
+                liner_ext_ideal: '',
+                medium_ideal: '',
+                entretapa_ideal: '',
+                onda2_ideal: '',
+                onda_refuerzo_ideal: '',
+                liner_int_ideal: '',
+                alternativas_aprobadas: []
+              }
+        );
       }
-    });                              
+    });                           
 
     const programasEnriquecidos = resProgramas.rows.map(prog => ({
       ...prog,
@@ -999,13 +1137,41 @@ router.post('/optimizar', async (req, res) => {
   } = req.body;
 
   try {
-    const [resPendCorr, resClaveInfo] = await Promise.all([
+    const [resPendCorr, resTodasClaves] = await Promise.all([
       db.query('SELECT * FROM public.corrugadora_pendientes WHERE pendiente > 0 ORDER BY fecha_entrega ASC NULLS LAST, numero_orden ASC'),
-      db.query('SELECT * FROM public.corrugadora_claves_material WHERE clave = $1', [normalizarClave(clave_objetivo)])
+      db.query('SELECT * FROM public.corrugadora_claves_material')
     ]);
 
-    const claveInfoObj = resClaveInfo.rows[0] || null;
-    const gramajeEfectivoM2 = calcularGramajeEfectivoClave(claveInfoObj);
+    // Mapa de claves con herencia automática (ej: "TMC6LI RH" hereda gramajes de "TMC6LI")
+    const clavesMap = new Map();
+    resTodasClaves.rows.forEach((c) => clavesMap.set(normalizarClave(c.clave), c));
+
+    const obtenerRecetaConFallback = (claveStr) => {
+      const full = normalizarClave(claveStr);
+      const base = full.split(/\s+/)[0];
+      const exact = clavesMap.get(full) || null;
+      const baseObj = clavesMap.get(base) || null;
+
+      if (exact && baseObj && exact !== baseObj) {
+        const tieneGramajeExacto =
+          (Number(exact.liner_ext_gramaje) || 0) +
+          (Number(exact.onda1_gramaje) || 0) +
+          (Number(exact.liner_int_gramaje) || 0) > 0;
+        if (!tieneGramajeExacto) {
+          return { ...baseObj, ...exact,
+            liner_ext_gramaje: baseObj.liner_ext_gramaje,
+            onda1_gramaje: baseObj.onda1_gramaje,
+            liner_int_gramaje: baseObj.liner_int_gramaje,
+            onda2_gramaje: baseObj.onda2_gramaje,
+            entretapa_gramaje: baseObj.entretapa_gramaje,
+            gramaje_total_teorico: baseObj.gramaje_total_teorico
+          };
+        }
+      }
+      return exact || baseObj || buscarRecetaPorClave(clavesMap, full);
+    };
+
+    const claveInfoObj = obtenerRecetaConFallback(clave_objetivo);
     const { trazMap, ordCodMap } = await cargarMapaTrazados();
 
     let candidatosBase = [];
@@ -1118,6 +1284,9 @@ router.post('/optimizar', async (req, res) => {
 
       const metrosCrudos = Math.min(...metrosPorPista.map(m => m.metros_ideales));
       const metrosCorrida = redondear50m(metrosCrudos);
+
+      const recetaPista = obtenerRecetaConFallback(pistas[0].orden.clave_material) || claveInfoObj;
+      const gramajeEfectivoM2 = calcularGramajeEfectivoClave(recetaPista);
       const consumoEstimadoKg = Math.round((bobina / 1000) * metrosCorrida * (gramajeEfectivoM2 / 1000));
 
       let desbalanceTotalPct = 0;
@@ -1897,7 +2066,7 @@ router.post('/stock-papeles/movimiento', async (req, res) => {
       delta = -cant;
     } else if (tipo_movimiento === 'AJUSTE') {
       stockNuevo = Number(cant.toFixed(2));
-      delta = Number((stockNuevo - stockAnt).toFixed(2));
+      delta = Number((stockNuevo - stockAnt).toFixed(2));  
     }
 
     await db.query(
