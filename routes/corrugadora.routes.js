@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 
-const ANCHOS_BASE_DEFAULT = [1000, 1400, 1650, 1800, 1900, 2050, 2150];
+const ANCHOS_BASE_DEFAULT = [1000, 1400, 1650, 1800, 1900, 2050, 2150]; 
 
 // =========================================================================
 // 1. INICIALIZACIÓN DE TABLAS DEL CEREBRO DE CORRUGADORA
@@ -71,6 +71,17 @@ const asegurarTablasCorrugadora = async () => {
         ADD COLUMN IF NOT EXISTS entretapa_ideal VARCHAR(80),
         ADD COLUMN IF NOT EXISTS entretapa_gramaje NUMERIC DEFAULT 0,
         ADD COLUMN IF NOT EXISTS entretapa_rct NUMERIC DEFAULT 0;
+    `).catch(() => {});
+
+    await db.query(`
+      ALTER TABLE public.corrugadora_claves_material
+        ADD COLUMN IF NOT EXISTS es_dual_arch BOOLEAN DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS onda_refuerzo_ideal VARCHAR(80);
+    `).catch(() => {});
+
+    await db.query(`
+      ALTER TABLE public.corrugadora_movimientos_papel
+        ADD COLUMN IF NOT EXISTS ancho_mm INTEGER DEFAULT 0;
     `).catch(() => {});
 
     // 3. Stock Real de Papeles / Bobinas (desde REGISTRO DE PAPELES.csv o Bobinas.csv)
@@ -758,7 +769,7 @@ router.get('/contexto', async (req, res) => {
         actualizado_en TIMESTAMP DEFAULT NOW()
       )
     `);
-    const [resAnchos, resClaves, resPapeles, resPendCorr, resProgramas, resRecetas] = await Promise.all([
+    const [resAnchos, resClaves, resPapeles, resPendCorr, resProgramas, resRecetas, resCatalogo] = await Promise.all([
       db.query('SELECT * FROM public.corrugadora_anchos_bobina ORDER BY ancho_mm ASC'),
       db.query('SELECT * FROM public.corrugadora_claves_material ORDER BY clave ASC'),
       db.query('SELECT * FROM public.corrugadora_stock_papeles ORDER BY (CASE WHEN stock_kg > 0 THEN 0 ELSE 1 END), tipo_papel ASC, gramaje ASC'),
@@ -847,7 +858,7 @@ router.get('/contexto', async (req, res) => {
           alternativas_aprobadas: []
         });
       }
-    });
+    });                              
 
     const programasEnriquecidos = resProgramas.rows.map(prog => ({
       ...prog,
@@ -864,6 +875,7 @@ router.get('/contexto', async (req, res) => {
       anchos: resAnchos.rows,
       claves: Array.from(clavesMap.values()).sort((a, b) => a.clave.localeCompare(b.clave)),
       papeles_stock: resPapeles.rows,
+      catalogo_papeles: resCatalogo.rows,
       pedidos: pedidosNormalizados,
       programas: programasEnriquecidos,
       recetas_formulas: resRecetas.rows
@@ -871,7 +883,8 @@ router.get('/contexto', async (req, res) => {
   } catch (error) {
     console.error('❌ Error cargando contexto de Corrugadora:', error.message);
     res.status(500).json({ error: 'Error al cargar contexto de corrugadora: ' + error.message });
-  }
+  }   
+
 });
 
 // =========================================================================
@@ -911,22 +924,55 @@ router.put('/anchos/:id/toggle', async (req, res) => {
 
 router.put('/claves/:clave', async (req, res) => {
   const claveClean = normalizarClave(req.params.clave);
-  const { onda, liner_ext_ideal, medium_ideal, liner_int_ideal, gramaje_total_teorico, alternativas_aprobadas } = req.body;
+  const {
+    onda,
+    es_doble_onda = false,
+    es_dual_arch = false,
+    liner_ext_ideal,
+    medium_ideal,
+    entretapa_ideal = '',
+    onda2_ideal = '',
+    onda_refuerzo_ideal = '',
+    liner_int_ideal,
+    gramaje_total_teorico,
+    alternativas_aprobadas
+  } = req.body;
+
+  const ondaNorm = String(onda || (es_doble_onda ? 'CB' : 'C')).toUpperCase();
+  const dobleFinal = Boolean(es_doble_onda || ondaNorm === 'CB' || ondaNorm === 'CE');
+  const dualFinal = Boolean(es_dual_arch);
+
   try {
     const result = await db.query(
       `INSERT INTO public.corrugadora_claves_material (
-         clave, onda, liner_ext_ideal, medium_ideal, liner_int_ideal, gramaje_total_teorico, alternativas_aprobadas
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+         clave, onda, es_doble_onda, es_dual_arch,
+         liner_ext_ideal, medium_ideal, entretapa_ideal, onda2_ideal, onda_refuerzo_ideal, liner_int_ideal,
+         gramaje_total_teorico, alternativas_aprobadas
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
        ON CONFLICT (clave) DO UPDATE SET
          onda = EXCLUDED.onda,
+         es_doble_onda = EXCLUDED.es_doble_onda,
+         es_dual_arch = EXCLUDED.es_dual_arch,
          liner_ext_ideal = EXCLUDED.liner_ext_ideal,
          medium_ideal = EXCLUDED.medium_ideal,
+         entretapa_ideal = EXCLUDED.entretapa_ideal,
+         onda2_ideal = EXCLUDED.onda2_ideal,
+         onda_refuerzo_ideal = EXCLUDED.onda_refuerzo_ideal,
          liner_int_ideal = EXCLUDED.liner_int_ideal,
          gramaje_total_teorico = EXCLUDED.gramaje_total_teorico,
          alternativas_aprobadas = EXCLUDED.alternativas_aprobadas
        RETURNING *`,
-      [
-        claveClean, onda || 'C', liner_ext_ideal || '', medium_ideal || '', liner_int_ideal || '',
+      [                                        
+        claveClean,
+        ondaNorm,
+        dobleFinal,
+        dualFinal,
+        liner_ext_ideal || '',
+        medium_ideal || '',
+        dobleFinal ? (entretapa_ideal || '') : '',
+        dobleFinal ? (onda2_ideal || '') : '',
+        dualFinal ? (onda_refuerzo_ideal || '') : '',
+        liner_int_ideal || '',
         Number(gramaje_total_teorico) || 0,
         JSON.stringify(Array.isArray(alternativas_aprobadas) ? alternativas_aprobadas : [])
       ]
@@ -1577,38 +1623,73 @@ router.put('/programas/:id', async (req, res) => {
   }
 });
 
-// Cambiar estado desde Cabina del Maquinista (Iniciar / Finalizar + Descuento Automático de Stock)
+// Cambiar estado desde Cabina del Maquinista (Iniciar / Finalizar + Descuento Automático Exacto por Código + Ancho)
 router.put('/programas/:id/estado', async (req, res) => {
   const { estado, metros_reales } = req.body;
+  const progId = Number(req.params.id);
+
   try {
     if (estado === 'En Proceso') {
       await db.query(
         `UPDATE public.corrugadora_programas
          SET estado = 'En Proceso', fecha_inicio = COALESCE(fecha_inicio, NOW())
          WHERE id = $1`,
-        [Number(req.params.id)]
+        [progId]
       );
-    } else if (estado === 'Finalizada') {
-      const mtsReales = Number(metros_reales) || 0;
+      return res.json({ status: 'ok' });
+    }
+
+    if (estado === 'Finalizada') {
+      // Solo procesa si NO estaba Finalizada (evita doble descuento por doble clic o reintento)
+      const prevRes = await db.query(
+        'SELECT * FROM public.corrugadora_programas WHERE id = $1',
+        [progId]
+      );
+      if (prevRes.rows.length === 0) {
+        return res.status(404).json({ error: 'Tirada no encontrada.' });
+      }
+      const progPrev = prevRes.rows[0];
+      if (progPrev.estado === 'Finalizada') {
+        return res.json({ status: 'ok', mensaje: 'La tirada ya estaba finalizada (stock ya descontado).' });
+      }
+
+      const mtsReales = Number(metros_reales) > 0
+        ? Number(metros_reales)
+        : (Number(progPrev.metros_lineales) || 0);
+
       const updProg = await db.query(
         `UPDATE public.corrugadora_programas
          SET estado = 'Finalizada', metros_reales = $1, fecha_fin = NOW()
-         WHERE id = $2
+         WHERE id = $2 AND estado <> 'Finalizada'
          RETURNING *`,
-        [mtsReales, Number(req.params.id)]
+        [mtsReales, progId]
       );
 
-      // 🔄 Descuento automático de stock físico por cada portabobina asignado
       const prog = updProg.rows[0];
+      const consumosRegistrados = [];
+
       if (prog && prog.portabobinas_asignados && mtsReales > 0) {
         const anchoBobina = Number(prog.ancho_bobina_mm) || 0;
         const anchoM = anchoBobina / 1000;
         const asignados = prog.portabobinas_asignados;
-        const claveBase = String(prog.clave_material || '').split(/\s+/)[0].toUpperCase();
-        const ondaProg = claveBase.includes('Z') ? 'CB' : claveBase.includes('E') ? 'E' : claveBase.includes('B') ? 'B' : 'C';
+
+        // Determinar tipo de onda real (desde clave configurada, portabobinas asignados o nombre de clave)
+        const claveNorm = normalizarClave(prog.clave_material);
+        const claveBase = claveNorm.split(/\s+/)[0];
+        const resClave = await db.query(
+          'SELECT onda, es_doble_onda FROM public.corrugadora_claves_material WHERE clave = $1 OR clave = $2 LIMIT 1',
+          [claveNorm, claveBase]
+        );
+        const tieneDobleEnPuestos = Boolean(asignados.entretapa?.codigo || asignados.onda_2?.codigo);
+        let ondaProg = resClave.rows[0]?.onda ||
+          (tieneDobleEnPuestos || claveBase.includes('Z') ? 'CB' : claveBase.includes('E') ? 'E' : claveBase.includes('B') ? 'B' : 'C');
+        if (tieneDobleEnPuestos && ondaProg !== 'CB' && ondaProg !== 'CE') {
+          ondaProg = 'CB';
+        }
 
         for (const [puesto, infoPapel] of Object.entries(asignados)) {
           if (!infoPapel || !infoPapel.codigo) continue;
+          const codPapel = String(infoPapel.codigo).trim().toUpperCase();
           const esOnda = puesto === 'onda_1' || puesto === 'onda_2' || puesto === 'onda_refuerzo';
           const factorOnda = esOnda ? obtenerFactorOnda(ondaProg, puesto) : 1;
           const gramaje = Number(infoPapel.gramaje) || 125;
@@ -1616,20 +1697,19 @@ router.put('/programas/:id/estado', async (req, res) => {
 
           if (kgConsumidos <= 0) continue;
 
-          // Busca primero el formato exacto de la corrida; si no existe, toma el de mayor stock
+          // 1. Buscar estrictamente el formato exacto de la corrida (codigo + anchoBobina)
           const resPap = await db.query(
             `SELECT ctid, codigo, nombre, stock_kg, ancho_mm
              FROM public.corrugadora_stock_papeles
-             WHERE codigo = $1
-             ORDER BY CASE WHEN COALESCE(ancho_mm, 0) = $2 THEN 0 ELSE 1 END, stock_kg DESC
+             WHERE codigo = $1 AND COALESCE(ancho_mm, 0) = $2
              LIMIT 1`,
-            [infoPapel.codigo, anchoBobina]
+            [codPapel, anchoBobina]
           );
 
           if (resPap.rows.length > 0) {
             const filaPap = resPap.rows[0];
             const stockAnt = Number(filaPap.stock_kg) || 0;
-            const stockNuevo = Number((stockAnt - kgConsumidos).toFixed(2)); // Permite saldo negativo temporal
+            const stockNuevo = Number((stockAnt - kgConsumidos).toFixed(2));
 
             await db.query(
               'UPDATE public.corrugadora_stock_papeles SET stock_kg = $1, actualizado_en = NOW() WHERE ctid = $2',
@@ -1638,20 +1718,23 @@ router.put('/programas/:id/estado', async (req, res) => {
 
             await db.query(
               `INSERT INTO public.corrugadora_movimientos_papel
-                 (codigo_papel, nombre_papel, tipo_movimiento, cantidad_kg, stock_anterior_kg, stock_nuevo_kg, codigo_tirada, observacion)
-               VALUES ($1, $2, 'CONSUMO_CORRUGADORA', $3, $4, $5, $6, $7)`,
+                 (codigo_papel, nombre_papel, ancho_mm, tipo_movimiento, cantidad_kg, stock_anterior_kg, stock_nuevo_kg, codigo_tirada, observacion)
+               VALUES ($1, $2, $3, 'CONSUMO_CORRUGADORA', $4, $5, $6, $7, $8)`,
               [
-                infoPapel.codigo,
+                codPapel,
                 filaPap.nombre || infoPapel.nombre || '',
+                anchoBobina,
                 -kgConsumidos,
                 stockAnt,
                 stockNuevo,
                 prog.codigo_tirada,
-                `Consumo automático (${puesto.toUpperCase()} · Onda ${ondaProg} ×${factorOnda} · ${mtsReales} mts · Bobina ${anchoBobina}mm)${stockNuevo < 0 ? ' [SALDO NEGATIVO TEMPORAL]' : ''}`
+                `Consumo real (${puesto.toUpperCase()} · Onda ${ondaProg}${factorOnda > 1 ? ` ×${factorOnda}` : ''} · ${mtsReales} mts · Bobina ${anchoBobina}mm)${stockNuevo < 0 ? ' [SALDO NEGATIVO TEMPORAL]' : ''}`
               ]
             );
+
+            consumosRegistrados.push({ puesto, codigo: codPapel, ancho_mm: anchoBobina, kg: kgConsumidos, stock_nuevo: stockNuevo });
           } else {
-            // Si el papel se corrió en tránsito y aún no existía en stock, lo crea con saldo negativo
+            // 2. Si ese ancho no estaba cargado aún, registra el saldo negativo en (codPapel, anchoBobina) sin tocar otros anchos
             const stockNuevo = Number((-kgConsumidos).toFixed(2));
             await db.query(
               `INSERT INTO public.corrugadora_stock_papeles
@@ -1660,31 +1743,41 @@ router.put('/programas/:id/estado', async (req, res) => {
                ON CONFLICT (codigo, ancho_mm) DO UPDATE SET
                  stock_kg = public.corrugadora_stock_papeles.stock_kg - $6,
                  actualizado_en = NOW()`,
-              [infoPapel.codigo, infoPapel.nombre || `${infoPapel.codigo} (En tránsito)`, gramaje, stockNuevo, anchoBobina, kgConsumidos]
+              [codPapel, infoPapel.nombre || `${codPapel} (En tránsito)`, gramaje, stockNuevo, anchoBobina, kgConsumidos]
             );
 
             await db.query(
               `INSERT INTO public.corrugadora_movimientos_papel
-                 (codigo_papel, nombre_papel, tipo_movimiento, cantidad_kg, stock_anterior_kg, stock_nuevo_kg, codigo_tirada, observacion)
-               VALUES ($1, $2, 'CONSUMO_CORRUGADORA', $3, 0, $4, $5, $6)`,
+                 (codigo_papel, nombre_papel, ancho_mm, tipo_movimiento, cantidad_kg, stock_anterior_kg, stock_nuevo_kg, codigo_tirada, observacion)
+               VALUES ($1, $2, $3, 'CONSUMO_CORRUGADORA', $4, 0, $5, $6, $7)`,
               [
-                infoPapel.codigo,
+                codPapel,
                 infoPapel.nombre || '',
+                anchoBobina,
                 -kgConsumidos,
                 stockNuevo,
                 prog.codigo_tirada,
-                `Consumo en tránsito (${puesto.toUpperCase()} · Onda ${ondaProg} ×${factorOnda} · ${mtsReales} mts · Bobina ${anchoBobina}mm) [PENDIENTE DE CARGA]`
+                `Consumo en tránsito (${puesto.toUpperCase()} · Onda ${ondaProg}${factorOnda > 1 ? ` ×${factorOnda}` : ''} · ${mtsReales} mts · Bobina ${anchoBobina}mm) [PENDIENTE DE CARGA]`
               ]
             );
+
+            consumosRegistrados.push({ puesto, codigo: codPapel, ancho_mm: anchoBobina, kg: kgConsumidos, stock_nuevo: stockNuevo });
           }
         }
       }
-    } else {
-      await db.query(
-        'UPDATE public.corrugadora_programas SET estado = $1 WHERE id = $2',
-        [estado, Number(req.params.id)]
-      );
+
+      const totalKgDescontados = Math.round(consumosRegistrados.reduce((s, c) => s + c.kg, 0));
+      return res.json({
+        status: 'ok',
+        mensaje: `Tirada ${prog.codigo_tirada} finalizada (${mtsReales} mts · ${totalKgDescontados.toLocaleString('es-AR')} kg descontados de stock).`,
+        consumos_registrados: consumosRegistrados
+      });
     }
+
+    await db.query(
+      'UPDATE public.corrugadora_programas SET estado = $1 WHERE id = $2',
+      [estado, progId]
+    );
     res.json({ status: 'ok' });
   } catch (error) {
     res.status(500).json({ error: 'Error actualizando estado: ' + error.message });
@@ -1734,13 +1827,14 @@ router.delete('/programas/:id', async (req, res) => {
 router.get('/stock-papeles', async (req, res) => {
   try {
     const [resPapeles, resMovs, resHoy] = await Promise.all([
-      db.query('SELECT * FROM public.corrugadora_stock_papeles ORDER BY tipo_papel ASC, gramaje ASC, codigo ASC'),
-      db.query('SELECT * FROM public.corrugadora_movimientos_papel ORDER BY fecha DESC LIMIT 60'),
+      db.query('SELECT * FROM public.corrugadora_stock_papeles ORDER BY tipo_papel ASC, gramaje ASC, codigo ASC, ancho_mm ASC'),
+      db.query('SELECT * FROM public.corrugadora_movimientos_papel ORDER BY fecha DESC LIMIT 80'),
       db.query(`
         SELECT COALESCE(SUM(ABS(cantidad_kg)), 0) AS kg_hoy
         FROM public.corrugadora_movimientos_papel
         WHERE tipo_movimiento = 'CONSUMO_CORRUGADORA'
-          AND fecha::date = CURRENT_DATE
+          AND (fecha AT TIME ZONE 'America/Argentina/Buenos_Aires')::date =
+              (NOW() AT TIME ZONE 'America/Argentina/Buenos_Aires')::date
       `)
     ]);
 
@@ -1767,22 +1861,31 @@ router.get('/stock-papeles', async (req, res) => {
 });
 
 router.post('/stock-papeles/movimiento', async (req, res) => {
-  const { codigo_papel, tipo_movimiento, cantidad_kg, observacion = '' } = req.body;
+  const { codigo_papel, ancho_mm = null, tipo_movimiento, cantidad_kg, observacion = '' } = req.body;
   const cant = Number(cantidad_kg);
+  const anchoNum = ancho_mm !== null && ancho_mm !== undefined ? Number(ancho_mm) : null;
+
   if (!codigo_papel || isNaN(cant) || cant < 0) {
     return res.status(400).json({ error: 'Datos de movimiento inválidos.' });
   }
 
   try {
-    const resPap = await db.query(
-      'SELECT codigo, nombre, stock_kg FROM public.corrugadora_stock_papeles WHERE codigo = $1',
-      [codigo_papel]
-    );
+    const resPap = anchoNum !== null
+      ? await db.query(
+          'SELECT ctid, codigo, nombre, stock_kg, ancho_mm FROM public.corrugadora_stock_papeles WHERE codigo = $1 AND COALESCE(ancho_mm, 0) = $2 LIMIT 1',
+          [codigo_papel, anchoNum]
+        )
+      : await db.query(
+          'SELECT ctid, codigo, nombre, stock_kg, ancho_mm FROM public.corrugadora_stock_papeles WHERE codigo = $1 ORDER BY stock_kg DESC LIMIT 1',
+          [codigo_papel]
+        );
+
     if (resPap.rows.length === 0) {
-      return res.status(404).json({ error: 'Papel no encontrado.' });
+      return res.status(404).json({ error: 'Papel / formato no encontrado.' });
     }
 
-    const stockAnt = Number(resPap.rows[0].stock_kg) || 0;
+    const fila = resPap.rows[0];
+    const stockAnt = Number(fila.stock_kg) || 0;
     let stockNuevo = stockAnt;
     let delta = cant;
 
@@ -1798,44 +1901,32 @@ router.post('/stock-papeles/movimiento', async (req, res) => {
     }
 
     await db.query(
-      'UPDATE public.corrugadora_stock_papeles SET stock_kg = $1, actualizado_en = NOW() WHERE codigo = $2',
-      [stockNuevo, codigo_papel]
+      'UPDATE public.corrugadora_stock_papeles SET stock_kg = $1, actualizado_en = NOW() WHERE ctid = $2',
+      [stockNuevo, fila.ctid]
     );
 
     await db.query(
       `INSERT INTO public.corrugadora_movimientos_papel
-         (codigo_papel, nombre_papel, tipo_movimiento, cantidad_kg, stock_anterior_kg, stock_nuevo_kg, observacion)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [codigo_papel, resPap.rows[0].nombre || '', tipo_movimiento, delta, stockAnt, stockNuevo, observacion || 'Movimiento manual']
+         (codigo_papel, nombre_papel, ancho_mm, tipo_movimiento, cantidad_kg, stock_anterior_kg, stock_nuevo_kg, observacion)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        codigo_papel,
+        fila.nombre || '',
+        Number(fila.ancho_mm) || 0,
+        tipo_movimiento,
+        delta,
+        stockAnt,
+        stockNuevo,
+        `${observacion || 'Movimiento manual'}${fila.ancho_mm ? ` [Bobina ${fila.ancho_mm}mm]` : ''}`
+      ]
     );
 
     res.json({
       status: 'ok',
-      mensaje: `Stock de ${codigo_papel} actualizado: ${stockAnt} kg → ${stockNuevo} kg.`
+      mensaje: `Stock de ${codigo_papel}${fila.ancho_mm ? ` [${fila.ancho_mm}mm]` : ''} actualizado: ${stockAnt} kg → ${stockNuevo} kg.`
     });
   } catch (error) {
     res.status(500).json({ error: 'Error registrando movimiento: ' + error.message });
-  }
-});
-
-// Registrar papel en tránsito (0 kg) para poder programar antes de que Depósito cargue el ingreso
-router.post('/stock-papeles/transito', async (req, res) => {
-  const { codigo, nombre = '', gramaje = 125, ancho_mm = 0, tipo_papel = 'EN TRANSITO' } = req.body;
-  const codLimpio = String(codigo || '').trim().toUpperCase();
-  if (!codLimpio) return res.status(400).json({ error: 'Ingresá un código de papel válido.' });
-
-  try {
-    const ins = await db.query(
-      `INSERT INTO public.corrugadora_stock_papeles
-         (codigo, nombre, tipo_papel, gramaje, stock_kg, ancho_mm, cantidad_bobinas, actualizado_en)
-       VALUES ($1, $2, $3, $4, 0, $5, 0, NOW())
-       ON CONFLICT (codigo, ancho_mm) DO UPDATE SET actualizado_en = NOW()
-       RETURNING *`,
-      [codLimpio, nombre || `${codLimpio} (En tránsito)`, tipo_papel, Number(gramaje) || 125, Number(ancho_mm) || 0]
-    );
-    res.json({ status: 'ok', papel: ins.rows[0], mensaje: `Papel ${codLimpio} habilitado en tránsito (0 kg).` });
-  } catch (error) {
-    res.status(500).json({ error: 'Error creando papel en tránsito: ' + error.message });
   }
 });
 
