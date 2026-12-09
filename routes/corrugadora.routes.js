@@ -199,6 +199,63 @@ const asegurarTablasCorrugadora = async () => {
       );
     `);
 
+    // 9. Historial Real de Programación Manual (Procusto) para Entrenamiento IA
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS public.corrugadora_historial_procusto (
+        id SERIAL PRIMARY KEY,
+        progr_num INTEGER NOT NULL,
+        grupo INTEGER DEFAULT 1,
+        tramo INTEGER NOT NULL,
+        metros NUMERIC(10,2) DEFAULT 0,
+        clave_material VARCHAR(80) NOT NULL,
+        bobina_mm INTEGER NOT NULL,
+        pedido INTEGER NOT NULL,
+        cliente VARCHAR(200),
+        producto VARCHAR(250),
+        trazados VARCHAR(120),
+        salidas NUMERIC(6,2) NOT NULL,
+        largo_mm NUMERIC(10,2) NOT NULL,
+        ancho_mm NUMERIC(10,2) NOT NULL,
+        programado NUMERIC(12,2) DEFAULT 0,
+        fabricado NUMERIC(12,2) DEFAULT 0,
+        actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (progr_num, grupo, tramo, pedido)
+      );
+    `);
+
+    // 10. Base de Conocimiento IA: Combinaciones / Firmas de Cuchillas Validadas
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS public.corrugadora_conocimiento_firmas (
+        id SERIAL PRIMARY KEY,
+        bobina_mm INTEGER NOT NULL,
+        clave_material VARCHAR(80) NOT NULL,
+        firma_medidas VARCHAR(200) NOT NULL,
+        veces_usada INTEGER DEFAULT 1,
+        metros_totales NUMERIC(14,2) DEFAULT 0,
+        trim_promedio_pct NUMERIC(6,2) DEFAULT 0,
+        salidas_totales INTEGER DEFAULT 1,
+        usa_reproceso_x2 BOOLEAN DEFAULT FALSE,
+        origen VARCHAR(30) DEFAULT 'PROCUSTO',
+        actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (bobina_mm, clave_material, firma_medidas)
+      );
+    `);
+
+    // 11. Base de Conocimiento IA: Perfil Estadístico Aprendido por Clave
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS public.corrugadora_conocimiento_claves (
+        clave_material VARCHAR(80) PRIMARY KEY,
+        tramos_analizados INTEGER DEFAULT 0,
+        metros_totales NUMERIC(14,2) DEFAULT 0,
+        bobina_dominante_mm INTEGER DEFAULT 2050,
+        trim_global_pct NUMERIC(6,2) DEFAULT 3.5,
+        trim_p90_pct NUMERIC(6,2) DEFAULT 6.5,
+        permite_trim_cero BOOLEAN DEFAULT FALSE,
+        tramos_reproceso_6_7 INTEGER DEFAULT 0,
+        actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
   } catch (err) {
     console.error('Aviso inicializando tablas de Corrugadora:', err.message);
   }
@@ -207,7 +264,44 @@ asegurarTablasCorrugadora();
 
 const normalizarClave = (txt) => {
   if (!txt) return 'SIN_CLAVE';
-  return String(txt).replace(/"/g, '').trim().toUpperCase();
+  return String(txt).replace(/"/g, '').replace(/\s+/g, ' ').trim().toUpperCase();
+};
+
+// Firma determinística de cuchillas: ej "337x5+417x1" (idéntica en SQL y JS)
+const armarFirmaMedidas = (listaPistas) => {
+  return (Array.isArray(listaPistas) ? listaPistas : [])
+    .map((p) => ({
+      a: Math.round(Number(p.ancho_mm ?? p.orden?.ancho_mm) || 0),
+      s: Math.round(Number(p.salidas) || 0)
+    }))
+    .filter((x) => x.a > 0 && x.s > 0)
+    .sort((x, y) => x.a - y.a || x.s - y.s)
+    .map((x) => `${x.a}x${x.s}`)
+    .join('+');
+};
+
+// Valida salidas físicas de Slitter (máx 5) y distribuye 1 o 2 tiras dobles (Reproceso ×2) para 6 o 7 planchas/corte
+const asignarReprocesoSlitter = (detallePistas) => {
+  const salidasTotales = detallePistas.reduce((acc, d) => acc + Number(d.salidas || 0), 0);
+  if (salidasTotales < 1 || salidasTotales > 7) return null;
+
+  let tirasDoblesPendientes = Math.max(0, salidasTotales - 5); // 0 para <=5, 1 para 6, 2 para 7
+  const resultado = detallePistas.map((d) => {
+    const paresDisponibles = Math.floor(Number(d.salidas || 0) / 2);
+    const tirasDobles = Math.min(tirasDoblesPendientes, paresDisponibles);
+    tirasDoblesPendientes -= tirasDobles;
+    return {
+      ...d,
+      reproceso_x2: tirasDobles > 0,
+      tiras_dobles_reproceso: tirasDobles,
+      salidas_slitter: Number(d.salidas) - tirasDobles,
+      ancho_tira_reproceso_mm: tirasDobles > 0 ? Number(d.ancho_mm) * 2 : 0
+    };
+  });
+
+  // Si no se pudo empaquetar dentro de 5 salidas físicas de Slitter, se descarta
+  if (tirasDoblesPendientes > 0) return null;
+  return resultado;
 };
 
 const parseFechaISO = (fechaStr) => {
@@ -1122,8 +1216,34 @@ router.put('/claves/:clave', async (req, res) => {
 });
 
 // =========================================================================
-// 5. 🧠 MOTOR DE IA: OPTIMIZADOR CALIBRADO (SLITTER 5 + 6 RETROCESO, GUILLOTINA 2, PIVOTE Y 50m)
+// 5. 🧠 MOTOR DE IA HÍBRIDO: REGLAS FÍSICAS (5 SLITTER / HASTA 7 PLANCHAS) + APRENDIZAJE PROCUSTO
 // =========================================================================
+const cargarConocimientoIA = async () => {
+  try {
+    const [resFirmas, resClavesIA] = await Promise.all([
+      db.query('SELECT * FROM public.corrugadora_conocimiento_firmas'),
+      db.query('SELECT * FROM public.corrugadora_conocimiento_claves')
+    ]);
+
+    const firmasClaveMap = new Map();   // key: `${bobina}|${clave}|${firma}` -> row
+    const firmasGlobalMap = new Map();  // key: `${bobina}|${firma}` -> veces totales
+    resFirmas.rows.forEach((r) => {
+      const clv = normalizarClave(r.clave_material);
+      const keyExact = `${Number(r.bobina_mm)}|${clv}|${r.firma_medidas}`;
+      firmasClaveMap.set(keyExact, r);
+      const keyGlob = `${Number(r.bobina_mm)}|${r.firma_medidas}`;
+      firmasGlobalMap.set(keyGlob, (firmasGlobalMap.get(keyGlob) || 0) + (Number(r.veces_usada) || 0));
+    });
+
+    const perfilesClaveMap = new Map();
+    resClavesIA.rows.forEach((r) => perfilesClaveMap.set(normalizarClave(r.clave_material), r));
+
+    return { firmasClaveMap, firmasGlobalMap, perfilesClaveMap };
+  } catch (e) {
+    return { firmasClaveMap: new Map(), firmasGlobalMap: new Map(), perfilesClaveMap: new Map() };
+  }
+};
+
 router.post('/optimizar', async (req, res) => {
   const {
     clave_objetivo,
@@ -1137,12 +1257,12 @@ router.post('/optimizar', async (req, res) => {
   } = req.body;
 
   try {
-    const [resPendCorr, resTodasClaves] = await Promise.all([
+    const [resPendCorr, resTodasClaves, conocimiento] = await Promise.all([
       db.query('SELECT * FROM public.corrugadora_pendientes WHERE pendiente > 0 ORDER BY fecha_entrega ASC NULLS LAST, numero_orden ASC'),
-      db.query('SELECT * FROM public.corrugadora_claves_material')
+      db.query('SELECT * FROM public.corrugadora_claves_material'),
+      cargarConocimientoIA()
     ]);
 
-    // Mapa de claves con herencia automática (ej: "TMC6LI RH" hereda gramajes de "TMC6LI")
     const clavesMap = new Map();
     resTodasClaves.rows.forEach((c) => clavesMap.set(normalizarClave(c.clave), c));
 
@@ -1158,7 +1278,9 @@ router.post('/optimizar', async (req, res) => {
           (Number(exact.onda1_gramaje) || 0) +
           (Number(exact.liner_int_gramaje) || 0) > 0;
         if (!tieneGramajeExacto) {
-          return { ...baseObj, ...exact,
+          return {
+            ...baseObj,
+            ...exact,
             liner_ext_gramaje: baseObj.liner_ext_gramaje,
             onda1_gramaje: baseObj.onda1_gramaje,
             liner_int_gramaje: baseObj.liner_int_gramaje,
@@ -1254,15 +1376,13 @@ router.post('/optimizar', async (req, res) => {
     const idPivote = ordenPivote ? Number(ordenPivote.numero_orden) : null;
 
     const redondear50m = (mts) => Math.max(100, Math.round(Number(mts || 0) / 50) * 50);
-
     const pool = candidatos.slice(0, 28);
     const propuestasCrudas = [];
 
     const evaluarCombinacion = (bobina, pistas) => {
-      // 🛑 RESTRICCIÓN 1: Slitter máx. 5 directo (6 permitido con alerta de Retroceso de Corte)
+      // 🛑 RESTRICCIÓN 1: Slitter máx. 5 salidas físicas (hasta 7 planchas/corte usando 1 o 2 tiras dobles Reproceso ×2)
       const salidasTotales = pistas.reduce((acc, p) => acc + p.salidas, 0);
-      if (salidasTotales < 1 || salidasTotales > 6) return;
-      const requiereRetroceso = salidasTotales > 5;
+      if (salidasTotales < 1 || salidasTotales > 7) return;
 
       // 🛑 RESTRICCIÓN 2: Guillotina máx. 2 largos diferentes
       const largosUnicos = new Set(pistas.map(p => p.orden.largo_mm));
@@ -1270,11 +1390,20 @@ router.post('/optimizar', async (req, res) => {
 
       const anchoUsado = pistas.reduce((acc, p) => acc + (p.orden.ancho_mm * p.salidas), 0);
       const trimMm = bobina - anchoUsado;
-      if (trimMm < Number(trim_minimo_mm)) return;
+
+      const clavePista = normalizarClave(pistas[0].orden.clave_material);
+      const perfilClave = conocimiento.perfilesClaveMap.get(clavePista) || null;
+      const esSimpleFazORollo = Boolean(
+        perfilClave?.permite_trim_cero ||
+        pistas.every(p => normalizarClave(p.orden.clave_material).startsWith('TSF') || Number(p.orden.largo_mm) >= 10000)
+      );
+      const trimMinEfectivo = esSimpleFazORollo ? 0 : Number(trim_minimo_mm);
+      if (trimMm < trimMinEfectivo) return;
 
       const trimPct = Number(((trimMm / bobina) * 100).toFixed(2));
       const incluyePivote = Boolean(idPivote && pistas.some(p => Number(p.orden.numero_orden) === idPivote));
-      const topeTrimEfectivo = incluyePivote ? Math.max(Number(trim_maximo_pct), 6.5) : Number(trim_maximo_pct);
+      const topeAprendido = perfilClave?.trim_p90_pct ? Math.min(7.5, Number(perfilClave.trim_p90_pct)) : 6.5;
+      const topeTrimEfectivo = incluyePivote ? Math.max(Number(trim_maximo_pct), topeAprendido) : Number(trim_maximo_pct);
       if (trimPct > topeTrimEfectivo) return;
 
       const metrosPorPista = pistas.map(p => ({
@@ -1285,12 +1414,12 @@ router.post('/optimizar', async (req, res) => {
       const metrosCrudos = Math.min(...metrosPorPista.map(m => m.metros_ideales));
       const metrosCorrida = redondear50m(metrosCrudos);
 
-      const recetaPista = obtenerRecetaConFallback(pistas[0].orden.clave_material) || claveInfoObj;
+      const recetaPista = obtenerRecetaConFallback(clavePista) || claveInfoObj;
       const gramajeEfectivoM2 = calcularGramajeEfectivoClave(recetaPista);
       const consumoEstimadoKg = Math.round((bobina / 1000) * metrosCorrida * (gramajeEfectivoM2 / 1000));
 
       let desbalanceTotalPct = 0;
-      const detallePistas = metrosPorPista.map(p => {
+      const detalleCrudo = metrosPorPista.map(p => {
         const planchasAProducir = Math.floor((metrosCorrida * 1000) / p.orden.largo_mm) * p.salidas;
         const cumplimientoPct = Math.min(150, Math.round((planchasAProducir / p.orden.planchas_necesarias) * 100));
         desbalanceTotalPct += Math.abs(100 - Math.min(100, cumplimientoPct));
@@ -1312,21 +1441,43 @@ router.post('/optimizar', async (req, res) => {
         };
       });
 
-      // 🧠 Score IA calibrado con reglas reales de planta
+      const pistasConReproceso = asignarReprocesoSlitter(detalleCrudo);
+      if (!pistasConReproceso) return;
+
+      const requiereReproceso = salidasTotales > 5;
+      const firmaMedidas = armarFirmaMedidas(pistasConReproceso);
+
+      // 🧠 Consulta a la Base de Conocimiento (Aprendizaje Procusto + NEXO)
+      const histClave = conocimiento.firmasClaveMap.get(`${bobina}|${clavePista}|${firmaMedidas}`);
+      const vecesExacta = Number(histClave?.veces_usada) || 0;
+      const vecesGlobal = Number(conocimiento.firmasGlobalMap.get(`${bobina}|${firmaMedidas}`)) || 0;
+      const validadoVeces = vecesExacta > 0 ? vecesExacta : vecesGlobal;
+
+      // 🧠 Score IA calibrado con reglas físicas + experiencia histórica
       let scoreBruto = 100 - (trimPct * 11) - ((desbalanceTotalPct / pistas.length) * 0.22);
-      if (bobina === 2050 || bobina === 2150) scoreBruto += 5; // Formatos dominantes (85%)
-      if (incluyePivote) scoreBruto += 6;                      // Continuidad en cascada
-      if (pistas.length === 2) scoreBruto += 3;                // Aprovecha 2 guillotinas
-      if (metrosCorrida >= 1000) scoreBruto += 3;              // Corrida estable
-      if (requiereRetroceso) scoreBruto -= 8;                  // Penalización por 6 salidas (retroceso de corte)
+      if (perfilClave && Number(perfilClave.bobina_dominante_mm) === bobina) scoreBruto += 5;
+      else if (bobina === 2050 || bobina === 2150) scoreBruto += 4;
+      if (incluyePivote) scoreBruto += 6;
+      if (pistas.length >= 2) scoreBruto += 3;
+      if (metrosCorrida >= 1000) scoreBruto += 3;
+      if (requiereReproceso && trimPct <= 3.5) scoreBruto += 2;
+
+      if (vecesExacta > 0) {
+        scoreBruto += Math.min(12, 4 + Math.floor(Math.log2(vecesExacta + 1) * 2));
+      } else if (vecesGlobal > 0) {
+        scoreBruto += Math.min(6, 2 + Math.floor(Math.log2(vecesGlobal + 1)));
+      }
 
       const scoreIA = Math.max(10, Math.min(99, Math.round(scoreBruto)));
-      const firma = `${bobina}|` + detallePistas.map(d => `${d.numero_orden}x${d.salidas}`).sort().join('+');
+      const firma = `${bobina}|` + pistasConReproceso.map(d => `${d.numero_orden}x${d.salidas}`).sort().join('+');
 
       propuestasCrudas.push({
         firma,
+        firma_medidas: firmaMedidas,
         score_ia: scoreIA,
-        clave_material: pistas[0].orden.clave_material,
+        validado_procusto_veces: validadoVeces,
+        validado_misma_clave: vecesExacta > 0,
+        clave_material: clavePista,
         ancho_bobina_mm: bobina,
         ancho_utilizado_mm: anchoUsado,
         trim_mm: trimMm,
@@ -1334,9 +1485,11 @@ router.post('/optimizar', async (req, res) => {
         metros_lineales: metrosCorrida,
         consumo_estimado_kg: consumoEstimadoKg,
         total_salidas: salidasTotales,
-        requiere_retroceso_corte: requiereRetroceso,
+        salidas_slitter_fisicas: Math.min(5, salidasTotales),
+        requiere_retroceso_corte: requiereReproceso,
+        requiere_reproceso_manual: requiereReproceso,
         incluye_orden_pivote: incluyePivote,
-        pistas: detallePistas
+        pistas: pistasConReproceso
       });
     };
 
@@ -1344,7 +1497,7 @@ router.post('/optimizar', async (req, res) => {
       for (let i = 0; i < pool.length; i++) {
         const ordA = pool[i];
         if (!forzar_orden_id || Number(ordA.numero_orden) === Number(forzar_orden_id)) {
-          for (let sA = 1; sA <= 6; sA++) {
+          for (let sA = 1; sA <= 7; sA++) {
             evaluarCombinacion(bobina, [{ orden: ordA, salidas: sA }]);
           }
         }
@@ -1353,9 +1506,9 @@ router.post('/optimizar', async (req, res) => {
           if (forzar_orden_id && Number(ordA.numero_orden) !== Number(forzar_orden_id) && Number(ordB.numero_orden) !== Number(forzar_orden_id)) {
             continue;
           }
-          for (let sA = 1; sA <= 5; sA++) {
-            for (let sB = 1; sB <= 5; sB++) {
-              if (sA + sB <= 6) {
+          for (let sA = 1; sA <= 6; sA++) {
+            for (let sB = 1; sB <= 6; sB++) {
+              if (sA + sB <= 7) {
                 evaluarCombinacion(bobina, [{ orden: ordA, salidas: sA }, { orden: ordB, salidas: sB }]);
               }
             }
@@ -1371,7 +1524,7 @@ router.post('/optimizar', async (req, res) => {
 
     const topPropuestas = Array.from(unicasMap.values())
       .sort((a, b) => b.score_ia - a.score_ia || a.trim_porcentaje - b.trim_porcentaje)
-      .slice(0, 15);
+      .slice(0, 25);
 
     res.json({ propuestas: topPropuestas, total_candidatos: candidatos.length });
   } catch (error) {
@@ -1379,7 +1532,7 @@ router.post('/optimizar', async (req, res) => {
   }
 });
 
-// 🧠 Armar Plan Completo en Cascada (Cierre 100%+ con escala 105% / 110% / 120%)
+// 🧠 Armar Plan Completo en Cascada (Cero Seteo Slitter + Trim Global + Reproceso hasta 7 + Memoria Procusto)
 router.post('/plan-completo', async (req, res) => {
   try {
     const {
@@ -1393,6 +1546,8 @@ router.post('/plan-completo', async (req, res) => {
       return res.status(400).json({ error: 'Seleccioná al menos 1 orden para armar el plan completo.' });
     }
 
+    const conocimiento = await cargarConocimientoIA();
+
     const bobinasActivas = (Array.isArray(bobinas) && bobinas.length > 0 ? bobinas : [2050, 2150])
       .map(Number)
       .filter(b => b >= 1000);
@@ -1405,7 +1560,6 @@ router.post('/plan-completo', async (req, res) => {
 
     const redondear50Arriba = (m) => Math.max(50, Math.ceil(m / 50) * 50);
 
-    // Estado vivo de cada pedido seleccionado
     const saldos = ordenes.map(o => {
       const planchas = Math.max(1, Number(o.planchas_necesarias || o.pendiente || 0));
       const cajas = Math.max(1, Number(o.cantidad_cajas || o.cajas || planchas));
@@ -1424,32 +1578,42 @@ router.post('/plan-completo', async (req, res) => {
 
     const tramos = [];
     const MAX_TRAMOS = 25;
+    let m2BrutoAcum = 0;
+    let m2RefileAcum = 0;
 
     for (let paso = 1; paso <= MAX_TRAMOS; paso++) {
       const activos = saldos.filter(s => s.restante > 0);
       if (activos.length === 0) break;
 
-      // Detectar Orden Pivote (la que más metros lineales pendientes tiene)
       const pivote = [...activos].sort((a, b) => (b.restante * b.largo_mm) - (a.restante * a.largo_mm))[0];
       const mejorTrimPivoteSolo = Math.min(
         ...bobinasActivas.map(b => {
-          const maxSal = Math.min(5, Math.floor((b - 20) / pivote.ancho_mm));
+          const maxSal = Math.min(7, Math.floor(b / pivote.ancho_mm));
           if (maxSal < 1) return 99;
           return ((b - maxSal * pivote.ancho_mm) / b) * 100;
         })
       );
       const pivoteDificil = mejorTrimPivoteSolo > 7.0;
-      const bobinaAnterior = tramos.length > 0 ? tramos[tramos.length - 1].ancho_bobina_mm : null;
+      const tramoPrevio = tramos.length > 0 ? tramos[tramos.length - 1] : null;
+      const bobinaAnterior = tramoPrevio ? tramoPrevio.ancho_bobina_mm : null;
+      const firmaAnterior = tramoPrevio ? tramoPrevio.firma_medidas : null;
 
       const buscarMejorTramo = (topeExtra) => {
         let mejor = null;
 
         const evaluar = (bobina, pistas) => {
           const salidasTot = pistas.reduce((s, p) => s + p.salidas, 0);
-          if (salidasTot < 1 || salidasTot > 6) return;
+          if (salidasTot < 1 || salidasTot > 7) return;
+
           const anchoUsado = pistas.reduce((s, p) => s + p.orden.ancho_mm * p.salidas, 0);
           const trimMm = bobina - anchoUsado;
-          if (trimMm < 20) return;
+          const claveTramo = normalizarClave(pistas[0].orden.clave_material);
+          const perfilClave = conocimiento.perfilesClaveMap.get(claveTramo) || null;
+          const esSFORollo = Boolean(
+            perfilClave?.permite_trim_cero ||
+            pistas.every(p => normalizarClave(p.orden.clave_material).startsWith('TSF') || Number(p.orden.largo_mm) >= 10000)
+          );
+          if (trimMm < (esSFORollo ? 0 : 20)) return;
 
           const trimPct = Number(((trimMm / bobina) * 100).toFixed(2));
           const incluyePivote = pistas.some(p => p.orden.numero_orden === pivote.numero_orden);
@@ -1462,7 +1626,6 @@ router.post('/plan-completo', async (req, res) => {
           const metrosMin = redondear50Arriba(Math.min(...metas.map(m => m.metros_req)));
           const metrosMax = redondear50Arriba(Math.max(...metas.map(m => m.metros_req)));
 
-          // Intentar fusionar cierres si ambas entran dentro de su tope (105/110/120%)
           let metrosCorrida = metrosMin;
           let fusionaCierre = false;
           if (pistas.length === 2 && metrosMax > metrosMin) {
@@ -1477,17 +1640,25 @@ router.post('/plan-completo', async (req, res) => {
             }
           }
 
+          // Presupuesto de Trim Global: permite cerrar un tramo hasta P90 aprendido si el global sigue sano
+          const m2BrutoNuevo = m2BrutoAcum + (bobina / 1000) * metrosCorrida;
+          const m2RefileNuevo = m2RefileAcum + (trimMm / 1000) * metrosCorrida;
+          const trimGlobalProyectado = m2BrutoNuevo > 0 ? (m2RefileNuevo / m2BrutoNuevo) * 100 : trimPct;
+          const topeP90 = perfilClave?.trim_p90_pct ? Math.min(7.5, Number(perfilClave.trim_p90_pct)) : 6.8;
+
           const topeTrim = topeExtra
             ? topeExtra
-            : incluyePivote
-              ? (metrosCorrida <= 2000 || pistas.length === 1 ? Math.max(Number(trim_maximo_pct), 8.0) : Math.max(Number(trim_maximo_pct), 6.5))
-              : Number(trim_maximo_pct);
+            : (trimGlobalProyectado <= Number(trim_maximo_pct) && incluyePivote)
+              ? Math.max(Number(trim_maximo_pct), topeP90)
+              : incluyePivote
+                ? (metrosCorrida <= 2000 || pistas.length === 1 ? Math.max(Number(trim_maximo_pct), 8.0) : Math.max(Number(trim_maximo_pct), 6.5))
+                : Number(trim_maximo_pct);
 
           if (trimPct > topeTrim) return;
 
           let excesoTope = 0;
           let cierraAlguna = 0;
-          const detallePistas = metas.map(p => {
+          const detalleCrudo = metas.map(p => {
             const planchasTirada = Math.floor((metrosCorrida * 1000) / p.orden.largo_mm) * p.salidas;
             const totalAcum = p.orden.producido + planchasTirada;
             const pctAcum = Math.round((totalAcum / p.orden.planchas_originales) * 100);
@@ -1512,21 +1683,34 @@ router.post('/plan-completo', async (req, res) => {
             };
           });
 
+          const pistasTramo = asignarReprocesoSlitter(detalleCrudo);
+          if (!pistasTramo) return;
+
+          const firmaMedidas = armarFirmaMedidas(pistasTramo);
+          const mismoSeteoSlitter = Boolean(bobinaAnterior === bobina && firmaAnterior && firmaAnterior === firmaMedidas);
+          const histExact = conocimiento.firmasClaveMap.get(`${bobina}|${claveTramo}|${firmaMedidas}`);
+          const vecesProcusto = Number(histExact?.veces_usada) || Number(conocimiento.firmasGlobalMap.get(`${bobina}|${firmaMedidas}`)) || 0;
+
           let score = 100 - (trimPct * 11) - (excesoTope * 2.5);
           if (incluyePivote) score += pivoteDificil ? 22 : 10;
           if (fusionaCierre) score += 12;
           if (cierraAlguna > 0) score += 4 * cierraAlguna;
           if (pistas.length === 2) score += 4;
-          if (bobina === 2050 || bobina === 2150) score += 2;    
-          if (salidasTot === 6) score -= 8;
-          if (bobinaAnterior && bobina === bobinaAnterior) score += 12; // Mantiene misma bobina
-          if (bobinaAnterior && bobina !== bobinaAnterior && metrosCorrida < 1000) score -= 18; // Evita cambiar bobina por < 1000 mts
-
+          if (perfilClave && Number(perfilClave.bobina_dominante_mm) === bobina) score += 4;
+          else if (bobina === 2050 || bobina === 2150) score += 2;
+          if (salidasTot >= 6 && trimPct <= 3.5) score += 3;
+          if (bobinaAnterior && bobina === bobinaAnterior) score += 12;
+          if (mismoSeteoSlitter) score += 14; // 🎯 Bonus Cero Seteo de Slitter (47.5% de los cambios reales en planta)
+          if (bobinaAnterior && bobina !== bobinaAnterior && metrosCorrida < 1000) score -= 18;
+          if (vecesProcusto > 0) score += Math.min(10, 3 + Math.floor(Math.log2(vecesProcusto + 1) * 2));
 
           if (!mejor || score > mejor.score) {
             mejor = {
               tramo: paso,
-              clave_material: pistas[0].orden.clave_material || '',
+              clave_material: claveTramo,
+              firma_medidas: firmaMedidas,
+              cero_seteo_slitter: mismoSeteoSlitter,
+              validado_procusto_veces: vecesProcusto,
               score: Math.round(score),
               ancho_bobina_mm: bobina,
               ancho_utilizado_mm: anchoUsado,
@@ -1535,30 +1719,30 @@ router.post('/plan-completo', async (req, res) => {
               metros_lineales: metrosCorrida,
               consumo_estimado_kg: Math.round((bobina / 1000) * metrosCorrida * (Number(gramaje_m2) / 1000)),
               total_salidas: salidasTot,
+              salidas_slitter_fisicas: Math.min(5, salidasTot),
+              requiere_reproceso_manual: salidasTot > 5,
               fusiona_cierre: fusionaCierre,
               incluye_orden_pivote: incluyePivote,
-              pistas: detallePistas
+              pistas: pistasTramo
             };
           }
         };
 
         for (const bobina of bobinasActivas) {
-          // 1 orden
           for (let i = 0; i < activos.length; i++) {
             const o1 = activos[i];
-            const maxS1 = Math.min(6, Math.floor((bobina - 20) / o1.ancho_mm));
+            const maxS1 = Math.min(7, Math.floor(bobina / o1.ancho_mm));
             for (let s1 = 1; s1 <= maxS1; s1++) {
               evaluar(bobina, [{ orden: o1, salidas: s1 }]);
             }
           }
-          // 2 órdenes
           for (let i = 0; i < activos.length; i++) {
             for (let j = i + 1; j < activos.length; j++) {
               const o1 = activos[i];
               const o2 = activos[j];
-              const maxS1 = Math.min(5, Math.floor((bobina - 20 - o2.ancho_mm) / o1.ancho_mm));
+              const maxS1 = Math.min(6, Math.floor((bobina - o2.ancho_mm) / o1.ancho_mm));
               for (let s1 = 1; s1 <= maxS1; s1++) {
-                const maxS2 = Math.min(6 - s1, Math.floor((bobina - 20 - s1 * o1.ancho_mm) / o2.ancho_mm));
+                const maxS2 = Math.min(7 - s1, Math.floor((bobina - s1 * o1.ancho_mm) / o2.ancho_mm));
                 for (let s2 = 1; s2 <= maxS2; s2++) {
                   evaluar(bobina, [{ orden: o1, salidas: s1 }, { orden: o2, salidas: s2 }]);
                 }
@@ -1569,11 +1753,13 @@ router.post('/plan-completo', async (req, res) => {
         return mejor;
       };
 
-      // Intento normal → si no hay combinación posible, amplía tope para no dejar saldos colgados
       const elegido = buscarMejorTramo(null) || buscarMejorTramo(12) || buscarMejorTramo(25);
       if (!elegido) break;
 
       tramos.push(elegido);
+      m2BrutoAcum += (elegido.ancho_bobina_mm / 1000) * elegido.metros_lineales;
+      m2RefileAcum += (elegido.trim_mm / 1000) * elegido.metros_lineales;
+
       for (const p of elegido.pistas) {
         const ref = saldos.find(s => s.numero_orden === p.numero_orden);
         if (ref) {
@@ -2048,7 +2234,7 @@ router.post('/stock-papeles/movimiento', async (req, res) => {
           'SELECT ctid, codigo, nombre, stock_kg, ancho_mm FROM public.corrugadora_stock_papeles WHERE codigo = $1 ORDER BY stock_kg DESC LIMIT 1',
           [codigo_papel]
         );
-
+                                                    
     if (resPap.rows.length === 0) {
       return res.status(404).json({ error: 'Papel / formato no encontrado.' });
     }
@@ -2121,6 +2307,241 @@ router.put('/pendientes/:numero_orden/cerrar', async (req, res) => {
     res.json({ status: 'ok', mensaje: `Orden #${numOrden} dada por cumplida y retirada de pendientes.` });
   } catch (error) {
     res.status(500).json({ error: 'Error cerrando orden pendiente: ' + error.message });
+  }
+});
+
+// =========================================================================
+// 10. 🎓 ENTRENAMIENTO IA: INGESTA DE HISTÓRICO PROCUSTO Y MINERÍA DE PATRONES
+// =========================================================================
+
+// A) Recibe un lote de filas de Procusto (idempotente, suma salidas si un pedido se repite en el mismo tramo)
+router.post('/entrenamiento/importar-procusto', async (req, res) => {
+  const { filas = [] } = req.body;
+  if (!Array.isArray(filas) || filas.length === 0) {
+    return res.status(400).json({ error: 'No se recibieron filas válidas.' });
+  }
+
+  try {
+    // Agrupar dentro del lote por (progr_num, grupo, tramo, pedido) para evitar conflicto SQL si el mismo pedido sale en 2 pistas
+    const agrupadas = new Map();
+    for (const f of filas) {
+      const progr = parseInt(f.progr_num, 10);
+      const grupo = parseInt(f.grupo, 10) || 1;
+      const tramo = parseInt(f.tramo, 10);
+      const pedido = parseInt(f.pedido, 10);
+      const bobina = Math.round(Number(f.bobina_mm) || 0);
+      const ancho = Number(f.ancho_mm) || 0;
+      const largo = Number(f.largo_mm) || 0;
+      const salidas = Number(f.salidas) || 0;
+      if (!progr || progr <= 0 || !tramo || !pedido || bobina < 1000 || ancho <= 0 || salidas <= 0) continue;
+
+      const key = `${progr}|${grupo}|${tramo}|${pedido}`;
+      if (agrupadas.has(key)) {
+        const prev = agrupadas.get(key);
+        prev.salidas = Number((prev.salidas + salidas).toFixed(2));
+        prev.programado += Number(f.programado) || 0;
+        prev.fabricado += Number(f.fabricado) || 0;
+      } else {
+        agrupadas.set(key, {
+          progr_num: progr,
+          grupo,
+          tramo,
+          metros: Number(f.metros) || 0,
+          clave_material: normalizarClave(f.clave_material),
+          bobina_mm: bobina,
+          pedido,
+          cliente: String(f.cliente || '').slice(0, 200),
+          producto: String(f.producto || '').slice(0, 250),
+          trazados: String(f.trazados || '').slice(0, 120),
+          salidas,
+          largo_mm: largo,
+          ancho_mm: ancho,
+          programado: Number(f.programado) || 0,
+          fabricado: Number(f.fabricado) || 0
+        });
+      }
+    }
+
+    const lista = Array.from(agrupadas.values());
+    if (lista.length === 0) {
+      return res.json({ status: 'ok', procesadas: 0 });
+    }
+
+    // Insert masivo parametrizado (veloz en Railway)
+    const values = [];
+    const placeholders = lista.map((r, idx) => {
+      const base = idx * 15;
+      values.push(
+        r.progr_num, r.grupo, r.tramo, r.metros, r.clave_material, r.bobina_mm,
+        r.pedido, r.cliente, r.producto, r.trazados, r.salidas, r.largo_mm,
+        r.ancho_mm, r.programado, r.fabricado
+      );
+      return `($${base+1},$${base+2},$${base+3},$${base+4},$${base+5},$${base+6},$${base+7},$${base+8},$${base+9},$${base+10},$${base+11},$${base+12},$${base+13},$${base+14},$${base+15}, NOW())`;
+    });
+
+    await db.query(
+      `INSERT INTO public.corrugadora_historial_procusto (
+         progr_num, grupo, tramo, metros, clave_material, bobina_mm,
+         pedido, cliente, producto, trazados, salidas, largo_mm,
+         ancho_mm, programado, fabricado, actualizado_en
+       ) VALUES ${placeholders.join(',')}
+       ON CONFLICT (progr_num, grupo, tramo, pedido) DO UPDATE SET
+         metros = EXCLUDED.metros,
+         clave_material = EXCLUDED.clave_material,
+         bobina_mm = EXCLUDED.bobina_mm,
+         salidas = EXCLUDED.salidas,
+         largo_mm = EXCLUDED.largo_mm,
+         ancho_mm = EXCLUDED.ancho_mm,
+         programado = EXCLUDED.programado,
+         fabricado = EXCLUDED.fabricado,
+         actualizado_en = NOW()`,
+      values
+    );
+
+    res.json({ status: 'ok', procesadas: lista.length });
+  } catch (error) {
+    res.status(500).json({ error: 'Error importando histórico de Procusto: ' + error.message });
+  }
+});
+
+// B) Minar patrones desde el historial completo y actualizar las tablas de conocimiento IA
+router.post('/entrenamiento/recalcular', async (req, res) => {
+  try {
+    // 1. Recalcular firmas de cuchillas ganadoras
+    await db.query("DELETE FROM public.corrugadora_conocimiento_firmas WHERE origen = 'PROCUSTO'");
+    await db.query(`
+      WITH tramos_agg AS (
+        SELECT
+          progr_num, grupo, tramo,
+          MAX(clave_material) AS clave_material,
+          MAX(bobina_mm) AS bobina_mm,
+          MAX(metros) AS metros,
+          ROUND(SUM(salidas))::int AS salidas_totales,
+          MAX(bobina_mm) - SUM(ancho_mm * salidas) AS trim_mm,
+          ROUND(((MAX(bobina_mm) - SUM(ancho_mm * salidas)) / NULLIF(MAX(bobina_mm), 0) * 100)::numeric, 2) AS trim_pct,
+          STRING_AGG(
+            ROUND(ancho_mm)::text || 'x' || ROUND(salidas)::text,
+            '+' ORDER BY ROUND(ancho_mm) ASC, ROUND(salidas) ASC
+          ) AS firma_medidas
+        FROM public.corrugadora_historial_procusto
+        WHERE progr_num > 0 AND bobina_mm >= 1000
+        GROUP BY progr_num, grupo, tramo
+        HAVING (MAX(bobina_mm) - SUM(ancho_mm * salidas)) >= 0
+           AND ROUND(SUM(salidas)) BETWEEN 1 AND 7
+      )
+      INSERT INTO public.corrugadora_conocimiento_firmas (
+        bobina_mm, clave_material, firma_medidas, veces_usada,
+        metros_totales, trim_promedio_pct, salidas_totales, usa_reproceso_x2, origen, actualizado_en
+      )
+      SELECT
+        bobina_mm,
+        clave_material,
+        firma_medidas,
+        COUNT(*)::int AS veces_usada,
+        ROUND(SUM(metros)::numeric, 2) AS metros_totales,
+        ROUND(AVG(trim_pct)::numeric, 2) AS trim_promedio_pct,
+        MAX(salidas_totales)::int AS salidas_totales,
+        BOOL_OR(salidas_totales >= 6) AS usa_reproceso_x2,
+        'PROCUSTO',
+        NOW()
+      FROM tramos_agg
+      GROUP BY bobina_mm, clave_material, firma_medidas
+      ON CONFLICT (bobina_mm, clave_material, firma_medidas) DO UPDATE SET
+        veces_usada = EXCLUDED.veces_usada,
+        metros_totales = EXCLUDED.metros_totales,
+        trim_promedio_pct = EXCLUDED.trim_promedio_pct,
+        salidas_totales = EXCLUDED.salidas_totales,
+        usa_reproceso_x2 = EXCLUDED.usa_reproceso_x2,
+        actualizado_en = NOW()
+    `);
+
+    // 2. Recalcular perfiles estadísticos por clave
+    await db.query('TRUNCATE TABLE public.corrugadora_conocimiento_claves');
+    await db.query(`
+      WITH tramos_agg AS (
+        SELECT
+          progr_num, grupo, tramo,
+          MAX(clave_material) AS clave_material,
+          MAX(bobina_mm) AS bobina_mm,
+          MAX(metros) AS metros,
+          ROUND(SUM(salidas))::int AS salidas_totales,
+          MAX(bobina_mm) - SUM(ancho_mm * salidas) AS trim_mm,
+          ((MAX(bobina_mm) - SUM(ancho_mm * salidas)) / NULLIF(MAX(bobina_mm), 0) * 100.0) AS trim_pct,
+          (MAX(bobina_mm) / 1000.0) * MAX(metros) AS m2_bruto,
+          ((MAX(bobina_mm) - SUM(ancho_mm * salidas)) / 1000.0) * MAX(metros) AS m2_refile
+        FROM public.corrugadora_historial_procusto
+        WHERE progr_num > 0 AND bobina_mm >= 1000
+        GROUP BY progr_num, grupo, tramo
+        HAVING (MAX(bobina_mm) - SUM(ancho_mm * salidas)) >= 0
+      )
+      INSERT INTO public.corrugadora_conocimiento_claves (
+        clave_material, tramos_analizados, metros_totales, bobina_dominante_mm,
+        trim_global_pct, trim_p90_pct, permite_trim_cero, tramos_reproceso_6_7, actualizado_en
+      )
+      SELECT
+        clave_material,
+        COUNT(*)::int,
+        ROUND(SUM(metros)::numeric, 2),
+        MODE() WITHIN GROUP (ORDER BY bobina_mm)::int,
+        ROUND((SUM(m2_refile) / NULLIF(SUM(m2_bruto), 0) * 100)::numeric, 2),
+        ROUND((PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY trim_pct))::numeric, 2),
+        BOOL_OR(trim_mm = 0 OR clave_material LIKE 'TSF%'),
+        SUM(CASE WHEN salidas_totales >= 6 THEN 1 ELSE 0 END)::int,
+        NOW()
+      FROM tramos_agg
+      GROUP BY clave_material
+    `);
+
+    const [cFirmas, cClaves] = await Promise.all([
+      db.query('SELECT COUNT(*)::int AS total FROM public.corrugadora_conocimiento_firmas'),
+      db.query('SELECT COUNT(*)::int AS total FROM public.corrugadora_conocimiento_claves')
+    ]);
+
+    res.json({
+      status: 'ok',
+      firmas_aprendidas: cFirmas.rows[0]?.total || 0,
+      claves_perfiladas: cClaves.rows[0]?.total || 0,
+      mensaje: `Cerebro IA entrenado: ${cFirmas.rows[0]?.total || 0} combinaciones validadas y ${cClaves.rows[0]?.total || 0} claves calibradas.`
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Error recalculando conocimiento IA: ' + error.message });
+  }
+});
+
+// C) Resumen del Cerebro IA para mostrar en el tablero del Programador
+router.get('/entrenamiento/resumen', async (req, res) => {
+  try {
+    const [resStats, resTopClaves, resTopFirmas] = await Promise.all([
+      db.query(`
+        WITH tramos_agg AS (
+          SELECT
+            progr_num, grupo, tramo,
+            MAX(bobina_mm) AS bobina_mm,
+            MAX(metros) AS metros,
+            MAX(bobina_mm) - SUM(ancho_mm * salidas) AS trim_mm
+          FROM public.corrugadora_historial_procusto
+          WHERE progr_num > 0 AND bobina_mm >= 1000
+          GROUP BY progr_num, grupo, tramo
+          HAVING (MAX(bobina_mm) - SUM(ancho_mm * salidas)) >= 0
+        )
+        SELECT
+          COUNT(DISTINCT progr_num)::int AS programas,
+          COUNT(*)::int AS tramos,
+          COALESCE(ROUND(SUM(metros)::numeric, 0), 0) AS metros_totales,
+          COALESCE(ROUND((SUM((trim_mm / 1000.0) * metros) / NULLIF(SUM((bobina_mm / 1000.0) * metros), 0) * 100)::numeric, 2), 0) AS trim_global_pct
+        FROM tramos_agg
+      `),
+      db.query('SELECT * FROM public.corrugadora_conocimiento_claves ORDER BY metros_totales DESC LIMIT 15'),
+      db.query('SELECT * FROM public.corrugadora_conocimiento_firmas ORDER BY veces_usada DESC, metros_totales DESC LIMIT 20')
+    ]);
+
+    res.json({
+      kpis: resStats.rows[0] || { programas: 0, tramos: 0, metros_totales: 0, trim_global_pct: 0 },
+      claves_aprendidas: resTopClaves.rows,
+      top_firmas: resTopFirmas.rows
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Error obteniendo resumen IA: ' + error.message });
   }
 });
 
