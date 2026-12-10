@@ -1591,11 +1591,12 @@ router.post('/plan-completo', async (req, res) => {
       const planchas = Math.max(1, Number(o.planchas_necesarias || o.pendiente || o.cantidad_pendiente || 0));
       const cajas = Math.max(1, Number(o.cantidad_cajas || o.cajas || planchas));
       const dias = calcularDiasHastaEntrega(o.fecha_entrega);
-      let nivelHorizonte = 0; // 0 = hoy, 2 = Semana Próxima (<=14d), 3 = Tercera Semana (15..21d)
+      let nivelHorizonte = 0; // 0 = hoy (tildado), 1 = Vencida/Esta Sem. (<=7d), 2 = Sem. Próxima (8..14d), 3 = 3ra Sem. (15..21d)
       if (esAdelanto) {
-        if (dias !== null && dias <= 14) nivelHorizonte = 2;
+        if (dias !== null && dias <= 7) nivelHorizonte = 1;
+        else if (dias !== null && dias >= 8 && dias <= 14) nivelHorizonte = 2;
         else if (dias !== null && dias >= 15 && dias <= 21) nivelHorizonte = 3;
-        else nivelHorizonte = 99; // Más allá de 3 semanas o sin fecha -> no se adelanta automáticamente
+        else nivelHorizonte = 99;
       }
 
       return {
@@ -1618,9 +1619,9 @@ router.post('/plan-completo', async (req, res) => {
     const idsHoy = new Set(saldos.map(s => s.numero_orden));
 
     const futurasSaldos = (Array.isArray(ordenes_futuras) ? ordenes_futuras : [])
-      .filter(o => !idsHoy.has(Number(o.numero_orden)))
-      .map(o => mapearSaldo(o, true))
-      .filter(o => o.ancho_mm > 0 && o.largo_mm > 0 && (o.nivel_horizonte === 2 || o.nivel_horizonte === 3));
+   .filter(o => !idsHoy.has(Number(o.numero_orden)))
+   .map(o => mapearSaldo(o, true))
+   .filter(o => o.ancho_mm > 0 && o.largo_mm > 0 && [1, 2, 3].includes(o.nivel_horizonte));
 
     const tramos = [];
     const MAX_TRAMOS = 25;
@@ -1954,15 +1955,16 @@ router.post('/plan-completo', async (req, res) => {
       };
 
       // 🎯 ESCALERA DE DECISIÓN:
-      // 1) Solo hoy dentro del Trim Máx -> 2) Adelanto Sem. +2 (<=14d) -> 3) Adelanto Sem. +3 (15-21d) -> 4) Fallback hoy
-      const topeEstricto = Number(trim_maximo_pct);
-      const elegido =
-        buscarMejorTramoHoy(topeEstricto, false) ||
-        buscarRescateFuturo(2, topeEstricto) ||
-        buscarRescateFuturo(3, topeEstricto) ||
-        buscarMejorTramoHoy(topeEstricto, true) ||
-        buscarMejorTramoHoy(12, false) ||
-        buscarMejorTramoHoy(25, false);
+   // 1) Hoy (tildados) -> 2) Vencidas/Esta Sem. (<=7d) -> 3) Sem. Próxima (8-14d) -> 4) 3ra Sem. (15-21d) -> 5) Fallback hoy
+   const topeEstricto = Number(trim_maximo_pct);
+   const elegido =
+     buscarMejorTramoHoy(topeEstricto, false) ||
+     buscarRescateFuturo(1, topeEstricto) ||
+     buscarRescateFuturo(2, topeEstricto) ||
+     buscarRescateFuturo(3, topeEstricto) ||
+     buscarMejorTramoHoy(topeEstricto, true) ||
+     buscarMejorTramoHoy(12, false) ||
+     buscarMejorTramoHoy(25, false);
 
       if (!elegido) break;
 
