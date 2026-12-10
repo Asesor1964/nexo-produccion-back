@@ -1507,7 +1507,7 @@ router.post('/optimizar', async (req, res) => {
             continue;
           }
           for (let sA = 1; sA <= 6; sA++) {
-            for (let sB = 1; sB <= 6; sB++) {
+            for (let sB = 1; sB <= 6; sB++) {   
               if (sA + sB <= 7) {
                 evaluarCombinacion(bobina, [{ orden: ordA, salidas: sA }, { orden: ordB, salidas: sB }]);
               }
@@ -1523,7 +1523,7 @@ router.post('/optimizar', async (req, res) => {
     });
 
     const topPropuestas = Array.from(unicasMap.values())
-      .sort((a, b) => b.score_ia - a.score_ia || a.trim_porcentaje - b.trim_porcentaje)
+      .sort((a, b) => (b.score_orden - a.score_orden) || (a.trim_porcentaje - b.trim_porcentaje))
       .slice(0, 25);
 
     res.json({ propuestas: topPropuestas, total_candidatos: candidatos.length });
@@ -1533,10 +1533,37 @@ router.post('/optimizar', async (req, res) => {
 });
 
 // 🧠 Armar Plan Completo en Cascada (Cero Seteo Slitter + Trim Global + Reproceso hasta 7 + Memoria Procusto)
+// Helper: calcula cuántos días faltan desde hoy hasta fecha_entrega (soporta DD/MM/YYYY y YYYY-MM-DD)
+const calcularDiasHastaEntrega = (fechaStr) => {
+  if (!fechaStr) return null;
+  const txt = String(fechaStr).trim();
+  let dt = null;
+
+  const mDMY = txt.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+  if (mDMY) {
+    let anio = Number(mDMY[3]);
+    if (anio < 100) anio += 2000;
+    dt = new Date(anio, Number(mDMY[2]) - 1, Number(mDMY[1]));
+  } else {
+    const mISO = txt.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (mISO) {
+      dt = new Date(Number(mISO[1]), Number(mISO[2]) - 1, Number(mISO[3]));
+    }
+  }
+  if (!dt || Number.isNaN(dt.getTime())) return null;
+
+  const hoy = new Date();
+  hoy.setHours(0, 0, 0, 0);
+  dt.setHours(0, 0, 0, 0);
+  return Math.round((dt.getTime() - hoy.getTime()) / (1000 * 60 * 60 * 24));
+};
+
+// 🧠 Armar Plan Completo en Cascada (Rescate Huérfana + Escalera Sem. +2 / Sem. +3 + Cero Seteo + Memoria Procusto)
 router.post('/plan-completo', async (req, res) => {
   try {
     const {
       ordenes = [],
+      ordenes_futuras = [],
       bobinas = [2050, 2150],
       trim_maximo_pct = 5.5,
       gramaje_m2 = 420
@@ -1560,9 +1587,17 @@ router.post('/plan-completo', async (req, res) => {
 
     const redondear50Arriba = (m) => Math.max(50, Math.ceil(m / 50) * 50);
 
-    const saldos = ordenes.map(o => {
-      const planchas = Math.max(1, Number(o.planchas_necesarias || o.pendiente || 0));
+    const mapearSaldo = (o, esAdelanto = false) => {
+      const planchas = Math.max(1, Number(o.planchas_necesarias || o.pendiente || o.cantidad_pendiente || 0));
       const cajas = Math.max(1, Number(o.cantidad_cajas || o.cajas || planchas));
+      const dias = calcularDiasHastaEntrega(o.fecha_entrega);
+      let nivelHorizonte = 0; // 0 = hoy, 2 = Semana Próxima (<=14d), 3 = Tercera Semana (15..21d)
+      if (esAdelanto) {
+        if (dias !== null && dias <= 14) nivelHorizonte = 2;
+        else if (dias !== null && dias >= 15 && dias <= 21) nivelHorizonte = 3;
+        else nivelHorizonte = 99; // Más allá de 3 semanas o sin fecha -> no se adelanta automáticamente
+      }
+
       return {
         ...o,
         numero_orden: Number(o.numero_orden),
@@ -1572,9 +1607,20 @@ router.post('/plan-completo', async (req, res) => {
         cajas_originales: cajas,
         restante: planchas,
         producido: 0,
-        tope_pct: getTopeSobreproduccion(cajas)
+        tope_pct: getTopeSobreproduccion(cajas),
+        es_adelanto: esAdelanto,
+        dias_entrega: dias,
+        nivel_horizonte: nivelHorizonte
       };
-    }).filter(o => o.ancho_mm > 0 && o.largo_mm > 0);
+    };
+
+    const saldos = ordenes.map(o => mapearSaldo(o, false)).filter(o => o.ancho_mm > 0 && o.largo_mm > 0);
+    const idsHoy = new Set(saldos.map(s => s.numero_orden));
+
+    const futurasSaldos = (Array.isArray(ordenes_futuras) ? ordenes_futuras : [])
+      .filter(o => !idsHoy.has(Number(o.numero_orden)))
+      .map(o => mapearSaldo(o, true))
+      .filter(o => o.ancho_mm > 0 && o.largo_mm > 0 && (o.nivel_horizonte === 2 || o.nivel_horizonte === 3));
 
     const tramos = [];
     const MAX_TRAMOS = 25;
@@ -1586,19 +1632,34 @@ router.post('/plan-completo', async (req, res) => {
       if (activos.length === 0) break;
 
       const pivote = [...activos].sort((a, b) => (b.restante * b.largo_mm) - (a.restante * a.largo_mm))[0];
-      const mejorTrimPivoteSolo = Math.min(
-        ...bobinasActivas.map(b => {
-          const maxSal = Math.min(7, Math.floor(b / pivote.ancho_mm));
-          if (maxSal < 1) return 99;
-          return ((b - maxSal * pivote.ancho_mm) / b) * 100;
-        })
-      );
-      const pivoteDificil = mejorTrimPivoteSolo > 7.0;
+
+      // 🛟 Detectar Órdenes Huérfanas (si quedan solas al final, exceden max(trim_maximo_pct, 7.5%))
+      const huerfanasSet = new Set();
+      activos.forEach(a => {
+        const mejorSolo = Math.min(
+          ...bobinasActivas.map(b => {
+            const maxSal = Math.min(7, Math.floor(b / a.ancho_mm));
+            if (maxSal < 1) return 99;
+            return ((b - maxSal * a.ancho_mm) / b) * 100;
+          })
+        );
+        if (mejorSolo > Math.max(Number(trim_maximo_pct), 7.5)) {
+          huerfanasSet.add(a.numero_orden);
+        }
+      });
+
+      const huerfanaChica = huerfanasSet.size > 0
+        ? [...activos]
+            .filter(a => huerfanasSet.has(a.numero_orden))
+            .sort((a, b) => (a.restante * a.largo_mm) - (b.restante * b.largo_mm))[0]?.numero_orden
+        : null;
+
       const tramoPrevio = tramos.length > 0 ? tramos[tramos.length - 1] : null;
       const bobinaAnterior = tramoPrevio ? tramoPrevio.ancho_bobina_mm : null;
       const firmaAnterior = tramoPrevio ? tramoPrevio.firma_medidas : null;
 
-      const buscarMejorTramo = (topeExtra) => {
+      // 1) Evaluador normal sobre los pedidos tildados de HOY
+      const buscarMejorTramoHoy = (topeTrimForzado, permitirToleranciaGlobal = false) => {
         let mejor = null;
 
         const evaluar = (bobina, pistas) => {
@@ -1640,30 +1701,30 @@ router.post('/plan-completo', async (req, res) => {
             }
           }
 
-          // Presupuesto de Trim Global: permite cerrar un tramo hasta P90 aprendido si el global sigue sano
-          const m2BrutoNuevo = m2BrutoAcum + (bobina / 1000) * metrosCorrida;
-          const m2RefileNuevo = m2RefileAcum + (trimMm / 1000) * metrosCorrida;
-          const trimGlobalProyectado = m2BrutoNuevo > 0 ? (m2RefileNuevo / m2BrutoNuevo) * 100 : trimPct;
-          const topeP90 = perfilClave?.trim_p90_pct ? Math.min(7.5, Number(perfilClave.trim_p90_pct)) : 6.8;
-
-          const topeTrim = topeExtra
-            ? topeExtra
-            : (trimGlobalProyectado <= Number(trim_maximo_pct) && incluyePivote)
-              ? Math.max(Number(trim_maximo_pct), topeP90)
-              : incluyePivote
-                ? (metrosCorrida <= 2000 || pistas.length === 1 ? Math.max(Number(trim_maximo_pct), 8.0) : Math.max(Number(trim_maximo_pct), 6.5))
-                : Number(trim_maximo_pct);
-
+          let topeTrim = Number(topeTrimForzado);
+          if (permitirToleranciaGlobal) {
+            const m2BrutoNuevo = m2BrutoAcum + (bobina / 1000) * metrosCorrida;
+            const m2RefileNuevo = m2RefileAcum + (trimMm / 1000) * metrosCorrida;
+            const trimGlobalProy = m2BrutoNuevo > 0 ? (m2RefileNuevo / m2BrutoNuevo) * 100 : trimPct;
+            const topeP90 = perfilClave?.trim_p90_pct ? Math.min(7.5, Number(perfilClave.trim_p90_pct)) : 6.8;
+            if (trimGlobalProy <= Number(trim_maximo_pct) && incluyePivote) {
+              topeTrim = Math.max(topeTrim, topeP90);
+            }
+          }
           if (trimPct > topeTrim) return;
 
           let excesoTope = 0;
           let cierraAlguna = 0;
+          let cierraHuerfanaChica = false;
           const detalleCrudo = metas.map(p => {
             const planchasTirada = Math.floor((metrosCorrida * 1000) / p.orden.largo_mm) * p.salidas;
             const totalAcum = p.orden.producido + planchasTirada;
             const pctAcum = Math.round((totalAcum / p.orden.planchas_originales) * 100);
             if (pctAcum > p.orden.tope_pct) excesoTope += (pctAcum - p.orden.tope_pct);
-            if (totalAcum >= p.orden.planchas_originales) cierraAlguna += 1;
+            if (totalAcum >= p.orden.planchas_originales) {
+              cierraAlguna += 1;
+              if (huerfanaChica && p.orden.numero_orden === huerfanaChica) cierraHuerfanaChica = true;
+            }
 
             return {
               numero_orden: p.orden.numero_orden,
@@ -1671,6 +1732,7 @@ router.post('/plan-completo', async (req, res) => {
               clave_material: p.orden.clave_material || '',
               cliente: p.orden.cliente,
               producto_descripcion: p.orden.producto_descripcion,
+              fecha_entrega: p.orden.fecha_entrega || '',
               ancho_mm: p.orden.ancho_mm,
               largo_mm: p.orden.largo_mm,
               salidas: p.salidas,
@@ -1679,7 +1741,9 @@ router.post('/plan-completo', async (req, res) => {
               planchas_tirada: planchasTirada,
               cumplimiento_pct: pctAcum,
               cumplimiento_acum_pct: pctAcum,
-              tope_pct: p.orden.tope_pct
+              tope_pct: p.orden.tope_pct,
+              es_adelanto: false,
+              nivel_horizonte: 0
             };
           });
 
@@ -1691,16 +1755,28 @@ router.post('/plan-completo', async (req, res) => {
           const histExact = conocimiento.firmasClaveMap.get(`${bobina}|${claveTramo}|${firmaMedidas}`);
           const vecesProcusto = Number(histExact?.veces_usada) || Number(conocimiento.firmasGlobalMap.get(`${bobina}|${firmaMedidas}`)) || 0;
 
+          const cantHuerfanas = pistas.filter(p => huerfanasSet.has(p.orden.numero_orden)).length;
+          const rescataHuerfanaChica = Boolean(huerfanaChica && pistas.length === 2 && pistas.some(p => p.orden.numero_orden === huerfanaChica));
+
           let score = 100 - (trimPct * 11) - (excesoTope * 2.5);
-          if (incluyePivote) score += pivoteDificil ? 22 : 10;
+          if (pistas.length === 2) {
+            score += 4;
+            if (cantHuerfanas === 2) score += 28; // Rescata 2 órdenes difíciles juntas
+            if (rescataHuerfanaChica) {
+              score += 25; // Absorbe la orden huérfana chica antes de quedarse sin pareja
+              if (cierraHuerfanaChica) {
+                score += 12 + Math.max(0, 15 - (metrosCorrida / 250));
+              }
+            }
+          }
+          if (incluyePivote) score += 10;
           if (fusionaCierre) score += 12;
           if (cierraAlguna > 0) score += 4 * cierraAlguna;
-          if (pistas.length === 2) score += 4;
           if (perfilClave && Number(perfilClave.bobina_dominante_mm) === bobina) score += 4;
           else if (bobina === 2050 || bobina === 2150) score += 2;
           if (salidasTot >= 6 && trimPct <= 3.5) score += 3;
           if (bobinaAnterior && bobina === bobinaAnterior) score += 12;
-          if (mismoSeteoSlitter) score += 14; // 🎯 Bonus Cero Seteo de Slitter (47.5% de los cambios reales en planta)
+          if (mismoSeteoSlitter) score += 14;
           if (bobinaAnterior && bobina !== bobinaAnterior && metrosCorrida < 1000) score -= 18;
           if (vecesProcusto > 0) score += Math.min(10, 3 + Math.floor(Math.log2(vecesProcusto + 1) * 2));
 
@@ -1710,6 +1786,9 @@ router.post('/plan-completo', async (req, res) => {
               clave_material: claveTramo,
               firma_medidas: firmaMedidas,
               cero_seteo_slitter: mismoSeteoSlitter,
+              rescata_huerfana: rescataHuerfanaChica,
+              nivel_adelanto: 0,
+              sugerir_esquinero: trimMm >= 180,
               validado_procusto_veces: vecesProcusto,
               score: Math.round(score),
               ancho_bobina_mm: bobina,
@@ -1753,7 +1832,138 @@ router.post('/plan-completo', async (req, res) => {
         return mejor;
       };
 
-      const elegido = buscarMejorTramo(null) || buscarMejorTramo(12) || buscarMejorTramo(25);
+      // 2) 📅 Escalera de Horizonte: Rescate con pedido de Semana Próxima (nivel 2) o Tercera Semana (nivel 3)
+      // Regla a prueba de errores: corre SOLO los metros que necesita el pedido de HOY (nunca sobreproduce el futuro)
+      const buscarRescateFuturo = (nivelObjetivo, topeTrimPct) => {
+        const candidatasFuturas = futurasSaldos.filter(f => f.nivel_horizonte === nivelObjetivo && f.restante > 0);
+        if (candidatasFuturas.length === 0) return null;
+
+        let mejor = null;
+        for (const bobina of bobinasActivas) {
+          for (const ordHoy of activos) {
+            for (const ordFut of candidatasFuturas) {
+              const maxS1 = Math.min(6, Math.floor((bobina - ordFut.ancho_mm) / ordHoy.ancho_mm));
+              for (let s1 = 1; s1 <= maxS1; s1++) {
+                const maxS2 = Math.min(7 - s1, Math.floor((bobina - s1 * ordHoy.ancho_mm) / ordFut.ancho_mm));
+                for (let s2 = 1; s2 <= maxS2; s2++) {
+                  const salidasTot = s1 + s2;
+                  const anchoUsado = s1 * ordHoy.ancho_mm + s2 * ordFut.ancho_mm;
+                  const trimMm = bobina - anchoUsado;
+                  if (trimMm < 20) continue;
+                  const trimPct = Number(((trimMm / bobina) * 100).toFixed(2));
+                  if (trimPct > topeTrimPct) continue;
+
+                  const metrosHoy = redondear50Arriba(Math.ceil((ordHoy.restante / s1) * (ordHoy.largo_mm / 1000)));
+                  const metrosFut = redondear50Arriba(Math.ceil((ordFut.restante / s2) * (ordFut.largo_mm / 1000)));
+                  // Corre SOLO lo que necesita la orden de hoy (o topea si la futura es aún más chica para no pasarse)
+                  const metrosCorrida = Math.min(metrosHoy, metrosFut);
+
+                  const prodHoy = Math.floor((metrosCorrida * 1000) / ordHoy.largo_mm) * s1;
+                  const prodFut = Math.floor((metrosCorrida * 1000) / ordFut.largo_mm) * s2;
+                  const pctHoyAcum = Math.round(((ordHoy.producido + prodHoy) / ordHoy.planchas_originales) * 100);
+                  const pctFutAcum = Math.round(((ordFut.producido + prodFut) / ordFut.planchas_originales) * 100);
+                  if (pctFutAcum > ordFut.tope_pct) continue;
+
+                  const detalleCrudo = [
+                    {
+                      numero_orden: ordHoy.numero_orden,
+                      codigo_producto: ordHoy.codigo_producto || '',
+                      clave_material: ordHoy.clave_material || '',
+                      cliente: ordHoy.cliente,
+                      producto_descripcion: ordHoy.producto_descripcion,
+                      fecha_entrega: ordHoy.fecha_entrega || '',
+                      ancho_mm: ordHoy.ancho_mm,
+                      largo_mm: ordHoy.largo_mm,
+                      salidas: s1,
+                      ancho_ocupado_mm: ordHoy.ancho_mm * s1,
+                      planchas_necesarias: ordHoy.planchas_originales,
+                      planchas_tirada: prodHoy,
+                      cumplimiento_pct: pctHoyAcum,
+                      cumplimiento_acum_pct: pctHoyAcum,
+                      tope_pct: ordHoy.tope_pct,
+                      es_adelanto: false,
+                      nivel_horizonte: 0
+                    },
+                    {
+                      numero_orden: ordFut.numero_orden,
+                      codigo_producto: ordFut.codigo_producto || '',
+                      clave_material: ordFut.clave_material || '',
+                      cliente: ordFut.cliente,
+                      producto_descripcion: ordFut.producto_descripcion,
+                      fecha_entrega: ordFut.fecha_entrega || '',
+                      ancho_mm: ordFut.ancho_mm,
+                      largo_mm: ordFut.largo_mm,
+                      salidas: s2,
+                      ancho_ocupado_mm: ordFut.ancho_mm * s2,
+                      planchas_necesarias: ordFut.planchas_originales,
+                      planchas_tirada: prodFut,
+                      cumplimiento_pct: pctFutAcum,
+                      cumplimiento_acum_pct: pctFutAcum,
+                      tope_pct: ordFut.tope_pct,
+                      es_adelanto: true,
+                      nivel_horizonte: nivelObjetivo
+                    }
+                  ];
+
+                  const pistasTramo = asignarReprocesoSlitter(detalleCrudo);
+                  if (!pistasTramo) continue;
+
+                  const claveTramo = normalizarClave(ordHoy.clave_material);
+                  const firmaMedidas = armarFirmaMedidas(pistasTramo);
+                  const histExact = conocimiento.firmasClaveMap.get(`${bobina}|${claveTramo}|${firmaMedidas}`);
+                  const vecesProcusto = Number(histExact?.veces_usada) || Number(conocimiento.firmasGlobalMap.get(`${bobina}|${firmaMedidas}`)) || 0;
+
+                  let score = 100 - (trimPct * 12);
+                  if (bobinaAnterior && bobina === bobinaAnterior) score += 14;
+                  if (prodHoy >= ordHoy.restante) score += 12; // Cierra el pedido de hoy en 1 tiro
+                  if (ordFut.dias_entrega !== null) score += Math.max(0, 14 - ordFut.dias_entrega) * 0.5; // Prefiere la fecha más cercana
+                  if (vecesProcusto > 0) score += Math.min(8, 2 + Math.floor(Math.log2(vecesProcusto + 1) * 2));
+
+                  if (!mejor || score > mejor.score) {
+                    mejor = {
+                      tramo: paso,
+                      clave_material: claveTramo,
+                      firma_medidas: firmaMedidas,
+                      cero_seteo_slitter: Boolean(bobinaAnterior === bobina && firmaAnterior && firmaAnterior === firmaMedidas),
+                      rescata_huerfana: true,
+                      nivel_adelanto: nivelObjetivo,
+                      fecha_adelanto: ordFut.fecha_entrega || '',
+                      sugerir_esquinero: false,
+                      validado_procusto_veces: vecesProcusto,
+                      score: Math.round(score),
+                      ancho_bobina_mm: bobina,
+                      ancho_utilizado_mm: anchoUsado,
+                      trim_mm: trimMm,
+                      trim_porcentaje: trimPct,
+                      metros_lineales: metrosCorrida,
+                      consumo_estimado_kg: Math.round((bobina / 1000) * metrosCorrida * (Number(gramaje_m2) / 1000)),
+                      total_salidas: salidasTot,
+                      salidas_slitter_fisicas: Math.min(5, salidasTot),
+                      requiere_reproceso_manual: salidasTot > 5,
+                      fusiona_cierre: false,
+                      incluye_orden_pivote: ordHoy.numero_orden === pivote.numero_orden,
+                      pistas: pistasTramo
+                    };
+                  }
+                }
+              }
+            }
+          }
+        }
+        return mejor;
+      };
+
+      // 🎯 ESCALERA DE DECISIÓN:
+      // 1) Solo hoy dentro del Trim Máx -> 2) Adelanto Sem. +2 (<=14d) -> 3) Adelanto Sem. +3 (15-21d) -> 4) Fallback hoy
+      const topeEstricto = Number(trim_maximo_pct);
+      const elegido =
+        buscarMejorTramoHoy(topeEstricto, false) ||
+        buscarRescateFuturo(2, topeEstricto) ||
+        buscarRescateFuturo(3, topeEstricto) ||
+        buscarMejorTramoHoy(topeEstricto, true) ||
+        buscarMejorTramoHoy(12, false) ||
+        buscarMejorTramoHoy(25, false);
+
       if (!elegido) break;
 
       tramos.push(elegido);
@@ -1761,10 +1971,16 @@ router.post('/plan-completo', async (req, res) => {
       m2RefileAcum += (elegido.trim_mm / 1000) * elegido.metros_lineales;
 
       for (const p of elegido.pistas) {
-        const ref = saldos.find(s => s.numero_orden === p.numero_orden);
-        if (ref) {
-          ref.producido += p.planchas_tirada;
-          ref.restante = Math.max(0, ref.planchas_originales - ref.producido);
+        const refHoy = saldos.find(s => s.numero_orden === p.numero_orden);
+        if (refHoy) {
+          refHoy.producido += p.planchas_tirada;
+          refHoy.restante = Math.max(0, refHoy.planchas_originales - refHoy.producido);
+        } else {
+          const refFut = futurasSaldos.find(s => s.numero_orden === p.numero_orden);
+          if (refFut) {
+            refFut.producido += p.planchas_tirada;
+            refFut.restante = Math.max(0, refFut.planchas_originales - refFut.producido);
+          }
         }
       }
     }
@@ -1775,9 +1991,13 @@ router.post('/plan-completo', async (req, res) => {
     const trimGlobalPct = totalM2Bruto > 0 ? Number(((totalM2Refile / totalM2Bruto) * 100).toFixed(2)) : 0;
     const totalKg = tramos.reduce((s, t) => s + t.consumo_estimado_kg, 0);
 
-    const resumenPedidos = saldos.map(s => ({
+    const futurasUsadas = futurasSaldos.filter(f => f.producido > 0);
+    const resumenPedidos = [...saldos, ...futurasUsadas].map(s => ({
       numero_orden: s.numero_orden,
       cliente: s.cliente,
+      fecha_entrega: s.fecha_entrega || '',
+      es_adelanto: Boolean(s.es_adelanto),
+      nivel_horizonte: s.nivel_horizonte || 0,
       planchas_originales: s.planchas_originales,
       cajas_originales: s.cajas_originales,
       producido: s.producido,
@@ -1862,6 +2082,37 @@ router.post('/aprobar-tirada', async (req, res) => {
           [numOrd]
         ).catch(() => {});
       }                    
+    }
+
+    // 🧠 Auto-aprendizaje continuo: guardar combinación aprobada desde NEXO en la memoria del Cerebro IA
+    try {
+      const firmaAprobada = armarFirmaMedidas(pistas);
+      const salTotAprob = (Array.isArray(pistas) ? pistas : []).reduce((acc, p) => acc + (Number(p.salidas) || 0), 0);
+      if (firmaAprobada && Number(ancho_bobina_mm) >= 1000 && clave_material) {
+        await db.query(
+          `INSERT INTO public.corrugadora_conocimiento_firmas (
+             bobina_mm, clave_material, firma_medidas, veces_usada,
+             metros_totales, trim_promedio_pct, salidas_totales, usa_reproceso_x2, origen, actualizado_en
+           ) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, 'NEXO', NOW())
+           ON CONFLICT (bobina_mm, clave_material, firma_medidas) DO UPDATE SET
+             veces_usada = public.corrugadora_conocimiento_firmas.veces_usada + 1,
+             metros_totales = public.corrugadora_conocimiento_firmas.metros_totales + EXCLUDED.metros_totales,
+             trim_promedio_pct = ROUND(((public.corrugadora_conocimiento_firmas.trim_promedio_pct + EXCLUDED.trim_promedio_pct) / 2.0)::numeric, 2),
+             usa_reproceso_x2 = public.corrugadora_conocimiento_firmas.usa_reproceso_x2 OR EXCLUDED.usa_reproceso_x2,
+             actualizado_en = NOW()`,
+          [
+            Math.round(Number(ancho_bobina_mm)),
+            normalizarClave(clave_material),
+            firmaAprobada,
+            Number(metros_lineales) || 0,
+            Number(trim_porcentaje) || 0,
+            salTotAprob || 1,
+            salTotAprob >= 6 || Boolean((pistas || []).some(p => p.reproceso_x2))
+          ]
+        );
+      }
+    } catch (errIA) {
+      console.warn('⚠️ Auto-aprendizaje NEXO omitido:', errIA.message);
     }
 
     res.json({
