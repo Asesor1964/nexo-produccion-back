@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 
-const ANCHOS_BASE_DEFAULT = [1000, 1400, 1650, 1800, 1900, 2050, 2150]; 
+const ANCHOS_BASE_DEFAULT = [1000, 1400, 1650, 1800, 1900, 2050, 2150];
 
 // =========================================================================
 // 1. INICIALIZACIÓN DE TABLAS DEL CEREBRO DE CORRUGADORA
@@ -14,7 +14,7 @@ const asegurarTablasCorrugadora = async () => {
       CREATE TABLE IF NOT EXISTS public.corrugadora_anchos_bobina (
         id SERIAL PRIMARY KEY,
         ancho_mm INTEGER UNIQUE NOT NULL,
-        activo BOOLEAN DEFAULT TRUE,   
+        activo BOOLEAN DEFAULT TRUE,
         observacion VARCHAR(120)
       );
     `);
@@ -79,11 +79,6 @@ const asegurarTablasCorrugadora = async () => {
         ADD COLUMN IF NOT EXISTS onda_refuerzo_ideal VARCHAR(80);
     `).catch(() => {});
 
-    await db.query(`
-      ALTER TABLE public.corrugadora_movimientos_papel
-        ADD COLUMN IF NOT EXISTS ancho_mm INTEGER DEFAULT 0;
-    `).catch(() => {});
-
     // 3. Stock Real de Papeles / Bobinas (desde REGISTRO DE PAPELES.csv o Bobinas.csv)
     await db.query(`
       CREATE TABLE IF NOT EXISTS public.corrugadora_stock_papeles (
@@ -102,6 +97,12 @@ const asegurarTablasCorrugadora = async () => {
         actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
     `);
+
+    await db.query(`
+      ALTER TABLE public.corrugadora_stock_papeles
+        ADD COLUMN IF NOT EXISTS ancho_mm INTEGER DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS cantidad_bobinas INTEGER DEFAULT 0;
+    `).catch(() => {});
 
     // 4. Cola Real de Pendientes de Corrugadora (desde PENDIENTES DE CORRUGADORA.csv)
     await db.query(`
@@ -133,7 +134,7 @@ const asegurarTablasCorrugadora = async () => {
         id SERIAL PRIMARY KEY,
         codigo_tirada VARCHAR(50),
         clave_material VARCHAR(80) NOT NULL,
-        papel_utilizado VARCHAR(180),
+        papel_utilizado TEXT,
         es_alternativa_manual BOOLEAN DEFAULT FALSE,
         motivo_alternativa TEXT,
         ancho_bobina_mm INTEGER NOT NULL,
@@ -158,12 +159,20 @@ const asegurarTablasCorrugadora = async () => {
         ADD COLUMN IF NOT EXISTS portabobinas_asignados JSONB DEFAULT NULL;
     `).catch(() => {});
 
+    // Migra la tabla que YA existe en Railway para sacar el límite viejo de 120 caracteres
+    await db.query(`
+      ALTER TABLE public.corrugadora_programas
+        ALTER COLUMN papel_utilizado TYPE TEXT,
+        ALTER COLUMN motivo_alternativa TYPE TEXT;
+    `).catch((e) => console.warn('Aviso migrando corrugadora_programas:', e.message));
+
     // 6. Historial de Movimientos y Consumos de Papel
     await db.query(`
       CREATE TABLE IF NOT EXISTS public.corrugadora_movimientos_papel (
         id SERIAL PRIMARY KEY,
         codigo_papel VARCHAR(60) NOT NULL,
         nombre_papel VARCHAR(200),
+        ancho_mm INTEGER DEFAULT 0,
         tipo_movimiento VARCHAR(30) NOT NULL,
         cantidad_kg NUMERIC(10,2) NOT NULL,
         stock_anterior_kg NUMERIC(10,2) DEFAULT 0,
@@ -174,6 +183,11 @@ const asegurarTablasCorrugadora = async () => {
       );
     `);
 
+    await db.query(`
+      ALTER TABLE public.corrugadora_movimientos_papel
+        ADD COLUMN IF NOT EXISTS ancho_mm INTEGER DEFAULT 0;
+    `).catch(() => {});
+
     // 7. Fórmulas Originales y Alternativas de Papeles (desde RECETAS.csv)
     await db.query(`
       CREATE TABLE IF NOT EXISTS public.corrugadora_recetas_formulas (
@@ -181,14 +195,22 @@ const asegurarTablasCorrugadora = async () => {
         clave VARCHAR(80) NOT NULL,
         formula_tipo VARCHAR(30) DEFAULT 'ORIGINAL',
         es_doble_onda BOOLEAN DEFAULT FALSE,
+        es_dual_arch BOOLEAN DEFAULT FALSE,
         liner_ext VARCHAR(60) DEFAULT '',
         onda_1 VARCHAR(60) DEFAULT '',
         entretapa VARCHAR(60) DEFAULT '',
         onda_2 VARCHAR(60) DEFAULT '',
+        onda_refuerzo VARCHAR(60) DEFAULT '',
         liner_int VARCHAR(60) DEFAULT '',
         actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
     `);
+
+    await db.query(`
+      ALTER TABLE public.corrugadora_recetas_formulas
+        ADD COLUMN IF NOT EXISTS es_dual_arch BOOLEAN DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS onda_refuerzo VARCHAR(60) DEFAULT '';
+    `).catch(() => {});
 
     // 8. Catálogo de Trazados por Código de Producto (desde TRAZADORES.csv)
     await db.query(`
@@ -255,7 +277,6 @@ const asegurarTablasCorrugadora = async () => {
         actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
     `);
-
   } catch (err) {
     console.error('Aviso inicializando tablas de Corrugadora:', err.message);
   }
@@ -317,7 +338,7 @@ const parseFechaISO = (fechaStr) => {
     const iso = `${anio}-${mes}-${dia}`;
     return isNaN(Date.parse(iso)) ? null : iso;
   }
-  return null;               
+  return null;
 };
 
 // Busca la receta exacta (ej. "TMZ390 RH") y si no existe, busca por código base ("TMZ390")
@@ -907,7 +928,7 @@ router.post('/importar-recetas', async (req, res) => {
     }
 
     res.json({
-      status: 'ok',                      
+      status: 'ok',
       procesadas,
       mensaje: `Se cargaron ${procesadas} fórmulas desde RECETAS.csv (${dualArchDetectadas} con Dual Arch desdobladas automáticamente).`
     });
@@ -1002,7 +1023,6 @@ router.get('/contexto', async (req, res) => {
         ORDER BY clave ASC, CASE WHEN formula_tipo = 'ORIGINAL' THEN 0 ELSE 1 END, id ASC
       `),
       db.query('SELECT * FROM public.corrugadora_catalogo_papeles ORDER BY codigo ASC')
-      
     ]);
 
     const { trazMap, ordCodMap } = await cargarMapaTrazados();
@@ -1032,7 +1052,7 @@ router.get('/contexto', async (req, res) => {
     } else {
       origenPedidos = 'ORDENES_PRODUCCION';
       const resOrd = await db.query(`
-        SELECT 
+        SELECT
           o.numero_orden AS id, o.numero_orden, o.codigo_producto,
           COALESCE(NULLIF(o.cliente, ''), p.cliente, 'Sin cliente') AS cliente,
           COALESCE(NULLIF(o.descripcion_producto, ''), p.descripcion, 'Sin descripción') AS producto_descripcion,
@@ -1064,7 +1084,7 @@ router.get('/contexto', async (req, res) => {
       });
     }
 
-       // Unimos claves de la tabla maestra + claves detectadas en pendientes (heredando receta base si existe)
+    // Unimos claves de la tabla maestra + claves detectadas en pendientes (heredando receta base si existe)
     const clavesMap = new Map();
     resClaves.rows.forEach(c => clavesMap.set(normalizarClave(c.clave), c));
     pedidosNormalizados.forEach(p => {
@@ -1090,7 +1110,7 @@ router.get('/contexto', async (req, res) => {
               }
         );
       }
-    });                           
+    });
 
     const programasEnriquecidos = resProgramas.rows.map(prog => ({
       ...prog,
@@ -1115,8 +1135,7 @@ router.get('/contexto', async (req, res) => {
   } catch (error) {
     console.error('❌ Error cargando contexto de Corrugadora:', error.message);
     res.status(500).json({ error: 'Error al cargar contexto de corrugadora: ' + error.message });
-  }   
-
+  }
 });
 
 // =========================================================================
@@ -1194,7 +1213,7 @@ router.put('/claves/:clave', async (req, res) => {
          gramaje_total_teorico = EXCLUDED.gramaje_total_teorico,
          alternativas_aprobadas = EXCLUDED.alternativas_aprobadas
        RETURNING *`,
-      [                                        
+      [
         claveClean,
         ondaNorm,
         dobleFinal,
@@ -1313,7 +1332,7 @@ router.post('/optimizar', async (req, res) => {
       }));
     } else {
       const resOrd = await db.query(`
-        SELECT 
+        SELECT
           o.numero_orden, COALESCE(NULLIF(o.cliente, ''), p.cliente, 'Sin cliente') AS cliente,
           COALESCE(NULLIF(o.descripcion_producto, ''), p.descripcion, 'Sin descripción') AS producto_descripcion,
           GREATEST(0, COALESCE(o.cantidad_programada, 0) - COALESCE(o.cantidad_fabricada, 0)) AS cantidad_pendiente,
@@ -1475,6 +1494,7 @@ router.post('/optimizar', async (req, res) => {
         firma,
         firma_medidas: firmaMedidas,
         score_ia: scoreIA,
+        score_orden: Number(scoreBruto.toFixed(2)),
         validado_procusto_veces: validadoVeces,
         validado_misma_clave: vecesExacta > 0,
         clave_material: clavePista,
@@ -1507,7 +1527,7 @@ router.post('/optimizar', async (req, res) => {
             continue;
           }
           for (let sA = 1; sA <= 6; sA++) {
-            for (let sB = 1; sB <= 6; sB++) {   
+            for (let sB = 1; sB <= 6; sB++) {
               if (sA + sB <= 7) {
                 evaluarCombinacion(bobina, [{ orden: ordA, salidas: sA }, { orden: ordB, salidas: sB }]);
               }
@@ -1532,7 +1552,6 @@ router.post('/optimizar', async (req, res) => {
   }
 });
 
-// 🧠 Armar Plan Completo en Cascada (Cero Seteo Slitter + Trim Global + Reproceso hasta 7 + Memoria Procusto)
 // Helper: calcula cuántos días faltan desde hoy hasta fecha_entrega (soporta DD/MM/YYYY y YYYY-MM-DD)
 const calcularDiasHastaEntrega = (fechaStr) => {
   if (!fechaStr) return null;
@@ -1558,7 +1577,7 @@ const calcularDiasHastaEntrega = (fechaStr) => {
   return Math.round((dt.getTime() - hoy.getTime()) / (1000 * 60 * 60 * 24));
 };
 
-// 🧠 Armar Plan Completo en Cascada (Rescate Huérfana + Escalera Sem. +2 / Sem. +3 + Cero Seteo + Memoria Procusto)
+// 🧠 Armar Plan Completo en Cascada (Rescate Huérfana + Escalera Semanal + Cierre Fusionado + Cero Seteo + Memoria Procusto)
 router.post('/plan-completo', async (req, res) => {
   try {
     const {
@@ -1619,9 +1638,9 @@ router.post('/plan-completo', async (req, res) => {
     const idsHoy = new Set(saldos.map(s => s.numero_orden));
 
     const futurasSaldos = (Array.isArray(ordenes_futuras) ? ordenes_futuras : [])
-   .filter(o => !idsHoy.has(Number(o.numero_orden)))
-   .map(o => mapearSaldo(o, true))
-   .filter(o => o.ancho_mm > 0 && o.largo_mm > 0 && [1, 2, 3].includes(o.nivel_horizonte));
+      .filter(o => !idsHoy.has(Number(o.numero_orden)))
+      .map(o => mapearSaldo(o, true))
+      .filter(o => o.ancho_mm > 0 && o.largo_mm > 0 && [1, 2, 3].includes(o.nivel_horizonte));
 
     const tramos = [];
     const MAX_TRAMOS = 25;
@@ -1781,7 +1800,7 @@ router.post('/plan-completo', async (req, res) => {
           if (bobinaAnterior && bobina !== bobinaAnterior && metrosCorrida < 1000) score -= 18;
           if (vecesProcusto > 0) score += Math.min(10, 3 + Math.floor(Math.log2(vecesProcusto + 1) * 2));
 
-          if (!mejor || score > mejor.score) {
+          if (!mejor || score > mejor.score_orden) {
             mejor = {
               tramo: paso,
               clave_material: claveTramo,
@@ -1792,6 +1811,7 @@ router.post('/plan-completo', async (req, res) => {
               sugerir_esquinero: trimMm >= 180,
               validado_procusto_veces: vecesProcusto,
               score: Math.round(score),
+              score_orden: score,
               ancho_bobina_mm: bobina,
               ancho_utilizado_mm: anchoUsado,
               trim_mm: trimMm,
@@ -1833,8 +1853,8 @@ router.post('/plan-completo', async (req, res) => {
         return mejor;
       };
 
-      // 2) 📅 Escalera de Horizonte: Rescate con pedido de Semana Próxima (nivel 2) o Tercera Semana (nivel 3)
-      // Regla a prueba de errores: corre SOLO los metros que necesita el pedido de HOY (nunca sobreproduce el futuro)
+      // 2) 📅 Escalera de Horizonte: Rescate con Esta Semana (1), Semana Próxima (2) o Tercera Semana (3)
+      // Regla a prueba de errores: corre los metros que necesita HOY (fusionando cierre solo si el adelantado entra en su tope)
       const buscarRescateFuturo = (nivelObjetivo, topeTrimPct) => {
         const candidatasFuturas = futurasSaldos.filter(f => f.nivel_horizonte === nivelObjetivo && f.restante > 0);
         if (candidatasFuturas.length === 0) return null;
@@ -1856,8 +1876,18 @@ router.post('/plan-completo', async (req, res) => {
 
                   const metrosHoy = redondear50Arriba(Math.ceil((ordHoy.restante / s1) * (ordHoy.largo_mm / 1000)));
                   const metrosFut = redondear50Arriba(Math.ceil((ordFut.restante / s2) * (ordFut.largo_mm / 1000)));
-                  // Corre SOLO lo que necesita la orden de hoy (o topea si la futura es aún más chica para no pasarse)
-                  const metrosCorrida = Math.min(metrosHoy, metrosFut);
+
+                  let metrosCorrida = Math.min(metrosHoy, metrosFut);
+                  let fusionaCierreFut = false;
+                  // Si estirar hasta metrosHoy evita un micro-tramo y el pedido adelantado entra en su tope comercial, fusiona el cierre
+                  if (metrosHoy > metrosFut) {
+                    const prodFutEst = Math.floor((metrosHoy * 1000) / ordFut.largo_mm) * s2;
+                    const pctFutEst = Math.round(((ordFut.producido + prodFutEst) / ordFut.planchas_originales) * 100);
+                    if (pctFutEst <= ordFut.tope_pct) {
+                      metrosCorrida = metrosHoy;
+                      fusionaCierreFut = true;
+                    }
+                  }
 
                   const prodHoy = Math.floor((metrosCorrida * 1000) / ordHoy.largo_mm) * s1;
                   const prodFut = Math.floor((metrosCorrida * 1000) / ordFut.largo_mm) * s2;
@@ -1919,8 +1949,9 @@ router.post('/plan-completo', async (req, res) => {
                   if (prodHoy >= ordHoy.restante) score += 12; // Cierra el pedido de hoy en 1 tiro
                   if (ordFut.dias_entrega !== null) score += Math.max(0, 14 - ordFut.dias_entrega) * 0.5; // Prefiere la fecha más cercana
                   if (vecesProcusto > 0) score += Math.min(8, 2 + Math.floor(Math.log2(vecesProcusto + 1) * 2));
+                  if (fusionaCierreFut) score += 10;
 
-                  if (!mejor || score > mejor.score) {
+                  if (!mejor || score > mejor.score_orden) {
                     mejor = {
                       tramo: paso,
                       clave_material: claveTramo,
@@ -1932,6 +1963,7 @@ router.post('/plan-completo', async (req, res) => {
                       sugerir_esquinero: false,
                       validado_procusto_veces: vecesProcusto,
                       score: Math.round(score),
+                      score_orden: score,
                       ancho_bobina_mm: bobina,
                       ancho_utilizado_mm: anchoUsado,
                       trim_mm: trimMm,
@@ -1941,7 +1973,7 @@ router.post('/plan-completo', async (req, res) => {
                       total_salidas: salidasTot,
                       salidas_slitter_fisicas: Math.min(5, salidasTot),
                       requiere_reproceso_manual: salidasTot > 5,
-                      fusiona_cierre: false,
+                      fusiona_cierre: fusionaCierreFut,
                       incluye_orden_pivote: ordHoy.numero_orden === pivote.numero_orden,
                       pistas: pistasTramo
                     };
@@ -1955,16 +1987,16 @@ router.post('/plan-completo', async (req, res) => {
       };
 
       // 🎯 ESCALERA DE DECISIÓN:
-   // 1) Hoy (tildados) -> 2) Vencidas/Esta Sem. (<=7d) -> 3) Sem. Próxima (8-14d) -> 4) 3ra Sem. (15-21d) -> 5) Fallback hoy
-   const topeEstricto = Number(trim_maximo_pct);
-   const elegido =
-     buscarMejorTramoHoy(topeEstricto, false) ||
-     buscarRescateFuturo(1, topeEstricto) ||
-     buscarRescateFuturo(2, topeEstricto) ||
-     buscarRescateFuturo(3, topeEstricto) ||
-     buscarMejorTramoHoy(topeEstricto, true) ||
-     buscarMejorTramoHoy(12, false) ||
-     buscarMejorTramoHoy(25, false);
+      // 1) Hoy (tildados) -> 2) Vencidas/Esta Sem. (<=7d) -> 3) Sem. Próxima (8-14d) -> 4) 3ra Sem. (15-21d) -> 5) Fallback hoy
+      const topeEstricto = Number(trim_maximo_pct);
+      const elegido =
+        buscarMejorTramoHoy(topeEstricto, false) ||
+        buscarRescateFuturo(1, topeEstricto) ||
+        buscarRescateFuturo(2, topeEstricto) ||
+        buscarRescateFuturo(3, topeEstricto) ||
+        buscarMejorTramoHoy(topeEstricto, true) ||
+        buscarMejorTramoHoy(12, false) ||
+        buscarMejorTramoHoy(25, false);
 
       if (!elegido) break;
 
@@ -2083,7 +2115,7 @@ router.post('/aprobar-tirada', async (req, res) => {
            WHERE numero_orden = $1`,
           [numOrd]
         ).catch(() => {});
-      }                    
+      }
     }
 
     // 🧠 Auto-aprendizaje continuo: guardar combinación aprobada desde NEXO en la memoria del Cerebro IA
@@ -2487,7 +2519,7 @@ router.post('/stock-papeles/movimiento', async (req, res) => {
           'SELECT ctid, codigo, nombre, stock_kg, ancho_mm FROM public.corrugadora_stock_papeles WHERE codigo = $1 ORDER BY stock_kg DESC LIMIT 1',
           [codigo_papel]
         );
-                                                    
+
     if (resPap.rows.length === 0) {
       return res.status(404).json({ error: 'Papel / formato no encontrado.' });
     }
@@ -2505,7 +2537,7 @@ router.post('/stock-papeles/movimiento', async (req, res) => {
       delta = -cant;
     } else if (tipo_movimiento === 'AJUSTE') {
       stockNuevo = Number(cant.toFixed(2));
-      delta = Number((stockNuevo - stockAnt).toFixed(2));  
+      delta = Number((stockNuevo - stockAnt).toFixed(2));
     }
 
     await db.query(
@@ -2535,6 +2567,34 @@ router.post('/stock-papeles/movimiento', async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ error: 'Error registrando movimiento: ' + error.message });
+  }
+});
+
+// Habilitar un papel oficial del Catálogo en tránsito (stock 0 kg) para un ancho específico sin pisar stock existente
+router.post('/stock-papeles/transito', async (req, res) => {
+  const { codigo, nombre = '', gramaje = 125, tipo_papel = 'EN TRANSITO', ancho_mm = 0 } = req.body;
+  const codClean = String(codigo || '').trim().toUpperCase();
+  const anchoNum = Math.round(Number(ancho_mm) || 0);
+
+  if (!codClean) {
+    return res.status(400).json({ error: 'Código de papel inválido.' });
+  }
+
+  try {
+    await db.query(
+      `INSERT INTO public.corrugadora_stock_papeles
+         (codigo, nombre, tipo_papel, gramaje, stock_kg, ancho_mm, cantidad_bobinas, actualizado_en)
+       VALUES ($1, $2, $3, $4, 0, $5, 0, NOW())
+       ON CONFLICT (codigo, ancho_mm) DO UPDATE SET
+         nombre = COALESCE(NULLIF(EXCLUDED.nombre, ''), public.corrugadora_stock_papeles.nombre),
+         gramaje = CASE WHEN EXCLUDED.gramaje > 0 THEN EXCLUDED.gramaje ELSE public.corrugadora_stock_papeles.gramaje END,
+         actualizado_en = NOW()`,
+      [codClean, String(nombre || codClean).trim(), String(tipo_papel || 'EN TRANSITO').trim(), Number(gramaje) || 125, anchoNum]
+    );
+
+    res.json({ status: 'ok', mensaje: `${codClean} habilitado en tránsito para ${anchoNum} mm.` });
+  } catch (error) {
+    res.status(500).json({ error: 'Error habilitando papel en tránsito: ' + error.message });
   }
 });
 
