@@ -1265,15 +1265,16 @@ const cargarConocimientoIA = async () => {
 
 router.post('/optimizar', async (req, res) => {
   const {
-    clave_objetivo,
-    claves_compatibles = [],
-    anchos_disponibles = [],
-    trim_minimo_mm = 20,
-    trim_maximo_pct = 5.5,
-    forzar_ancho_bobina = null,
-    forzar_orden_id = null,
-    ordenes_seleccionadas = []
-  } = req.body;
+  clave_objetivo,
+  claves_compatibles = [],
+  anchos_disponibles = [],
+  trim_minimo_mm = 20,
+  trim_maximo_pct = 5.5,
+  demasia_planchas = 0,
+  forzar_ancho_bobina = null,
+  forzar_orden_id = null,
+  ordenes_seleccionadas = []
+} = req.body;
 
   try {
     const [resPendCorr, resTodasClaves, conocimiento] = await Promise.all([
@@ -1440,10 +1441,11 @@ router.post('/optimizar', async (req, res) => {
       const topeTrimEfectivo = incluyePivote ? Math.max(Number(trim_maximo_pct), topeAprendido) : Number(trim_maximo_pct);
       if (trimPct > topeTrimEfectivo) return;
 
-      const metrosPorPista = pistas.map(p => ({
-        ...p,
-        metros_ideales: Math.ceil((p.orden.planchas_necesarias / p.salidas) * (p.orden.largo_mm / 1000))
-      }));
+      const demasiaFija = Math.max(0, Number(demasia_planchas) || 0);
+const metrosPorPista = pistas.map(p => ({
+  ...p,
+  metros_ideales: Math.ceil(((p.orden.planchas_necesarias + demasiaFija) / p.salidas) * (p.orden.largo_mm / 1000))
+}));
 
       const metrosCrudos = Math.min(...metrosPorPista.map(m => m.metros_ideales));
       const metrosCorrida = redondear50m(metrosCrudos);
@@ -1606,13 +1608,14 @@ const calcularDiasHastaEntrega = (fechaStr) => {
 router.post('/plan-completo', async (req, res) => {
   try {
     const {
-      ordenes = [],
-      ordenes_futuras = [],
-      orden_prioritaria_id = null,
-      bobinas = [2050, 2150],
-      trim_maximo_pct = 5.5,
-      gramaje_m2 = 420
-    } = req.body;
+  ordenes = [],
+  ordenes_futuras = [],
+  orden_prioritaria_id = null,
+  bobinas = [2050, 2150],
+  trim_maximo_pct = 5.5,
+  demasia_planchas = 0,
+  gramaje_m2 = 420
+} = req.body;
 
     if (!Array.isArray(ordenes) || ordenes.length === 0) {
       return res.status(400).json({ error: 'Seleccioná al menos 1 orden para armar el plan completo.' });
@@ -1633,6 +1636,10 @@ router.post('/plan-completo', async (req, res) => {
     const redondear50Arriba = (m) => Math.max(50, Math.ceil(m / 50) * 50);
 
     const mapearSaldo = (o, esAdelanto = false) => {
+      const demasiaFija = Math.max(0, Number(demasia_planchas) || 0);
+      const metaPlanchas = planchas + demasiaFija;
+      const topePct = getTopeSobreproduccion(cajas);
+      const topePlanchasMax = Math.round(planchas * (topePct / 100)) + demasiaFija;
       const planchas = Math.max(1, Number(o.planchas_necesarias || o.pendiente || o.cantidad_pendiente || 0));
       const cajas = Math.max(1, Number(o.cantidad_cajas || o.cajas || planchas));
       const dias = calcularDiasHastaEntrega(o.fecha_entrega);
@@ -1651,7 +1658,9 @@ router.post('/plan-completo', async (req, res) => {
         largo_mm: Number(o.largo_mm),
         planchas_originales: planchas,
         cajas_originales: cajas,
-        restante: planchas,
+        meta_planchas: metaPlanchas,
+        tope_planchas_max: topePlanchasMax,
+        restante: metaPlanchas,
         producido: 0,
         tope_pct: getTopeSobreproduccion(cajas),
         es_adelanto: esAdelanto,
@@ -1731,7 +1740,7 @@ router.post('/plan-completo', async (req, res) => {
           const trimPct = Number(((trimMm / bobina) * 100).toFixed(2));
           const incluyePivote = pistas.some(p => p.orden.numero_orden === pivote.numero_orden);
 
-          const metas = pistas.map(p => ({
+          const metas = pistas.map(p => ({  
             ...p,
             metros_req: Math.ceil((p.orden.restante / p.salidas) * (p.orden.largo_mm / 1000))
           }));
@@ -1744,8 +1753,7 @@ router.post('/plan-completo', async (req, res) => {
           if (pistas.length === 2 && metrosMax > metrosMin) {
             const todasDentroTope = metas.every(p => {
               const prod = Math.floor((metrosMax * 1000) / p.orden.largo_mm) * p.salidas;
-              const pctFinal = ((p.orden.producido + prod) / p.orden.planchas_originales) * 100;
-              return pctFinal <= p.orden.tope_pct;
+              return (p.orden.producido + prod) <= p.orden.tope_planchas_max;
             });
             if (todasDentroTope) {
               metrosCorrida = metrosMax;
@@ -1773,7 +1781,7 @@ router.post('/plan-completo', async (req, res) => {
             const totalAcum = p.orden.producido + planchasTirada;
             const pctAcum = Math.round((totalAcum / p.orden.planchas_originales) * 100);
             if (pctAcum > p.orden.tope_pct) excesoTope += (pctAcum - p.orden.tope_pct);
-            if (totalAcum >= p.orden.planchas_originales) {
+            if (totalAcum >= p.orden.meta_planchas) {
               cierraAlguna += 1;
               if (huerfanaChica && p.orden.numero_orden === huerfanaChica) cierraHuerfanaChica = true;
             }
@@ -2053,12 +2061,12 @@ router.post('/plan-completo', async (req, res) => {
         const refHoy = saldos.find(s => s.numero_orden === p.numero_orden);
         if (refHoy) {
           refHoy.producido += p.planchas_tirada;
-          refHoy.restante = Math.max(0, refHoy.planchas_originales - refHoy.producido);
+          refHoy.restante = Math.max(0, refHoy.meta_planchas - refHoy.producido);
         } else {
           const refFut = futurasSaldos.find(s => s.numero_orden === p.numero_orden);
           if (refFut) {
             refFut.producido += p.planchas_tirada;
-            refFut.restante = Math.max(0, refFut.planchas_originales - refFut.producido);
+            refFut.restante = Math.max(0, refFut.meta_planchas - refFut.producido);
           }
         }
       }
