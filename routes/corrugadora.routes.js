@@ -11,7 +11,7 @@ const asegurarTablasCorrugadora = async () => {
   try {
     // 1. Formatos / Anchos de bobina disponibles
     await db.query(`
-      CREATE TABLE IF NOT EXISTS public.corrugadora_anchos_bobina (
+      CREATE TABLE IF NOT EXISTS public.corrugadora_anchos_bobina (  
         id SERIAL PRIMARY KEY,
         ancho_mm INTEGER UNIQUE NOT NULL,
         activo BOOLEAN DEFAULT TRUE,
@@ -1371,10 +1371,16 @@ router.post('/optimizar', async (req, res) => {
       (Array.isArray(ordenes_seleccionadas) ? ordenes_seleccionadas : []).map(Number)
     );
 
+    const forzarNum = forzar_orden_id ? Number(forzar_orden_id) : null;
+    // Si solo quedó tildada la orden prioritaria, igual permite cruzarla contra el resto de la clave para buscarle pareja
+    const usarFiltroSeleccion =
+      seleccionSet.size > 0 &&
+      !(forzarNum && seleccionSet.size === 1 && seleccionSet.has(forzarNum));
+
     const candidatos = candidatosBase
       .filter(p => p.ancho_mm > 100 && p.largo_mm > 100 && p.planchas_necesarias > 0)
       .filter(p => clavesFiltro.size === 0 || clavesFiltro.has(p.clave_material))
-      .filter(p => seleccionSet.size === 0 || seleccionSet.has(Number(p.numero_orden)));
+      .filter(p => !usarFiltroSeleccion || seleccionSet.has(Number(p.numero_orden)));
 
     if (candidatos.length === 0) {
       return res.json({ propuestas: [], total_candidatos: 0, mensaje: 'No hay pedidos pendientes con medidas válidas para esta clave.' });
@@ -1386,16 +1392,25 @@ router.post('/optimizar', async (req, res) => {
 
     if (forzar_ancho_bobina) bobinas = [Number(forzar_ancho_bobina)];
 
-    // 🎯 Detectar Orden Pivote (la de mayor metros lineales pendientes para armar cascada)
-    const ordenPivote = [...candidatos].sort((a, b) => {
-      const mA = (a.planchas_necesarias * a.largo_mm) / 1000;
-      const mB = (b.planchas_necesarias * b.largo_mm) / 1000;
-      return mB - mA;
-    })[0];
+    // ⭐ Si hay orden prioritaria, va primera en la lista para que NUNCA quede afuera del cupo
+    const candidatosOrdenados = forzarNum
+      ? [...candidatos].sort(
+          (a, b) => (Number(b.numero_orden) === forzarNum ? 1 : 0) - (Number(a.numero_orden) === forzarNum ? 1 : 0)
+        )
+      : candidatos;
+
+    // 🎯 Orden Pivote: si hay orden prioritaria manda ella; si no, la de mayor metros pendientes
+    const ordenPivote =
+      (forzarNum && candidatosOrdenados.find(c => Number(c.numero_orden) === forzarNum)) ||
+      [...candidatosOrdenados].sort((a, b) => {
+        const mA = (a.planchas_necesarias * a.largo_mm) / 1000;
+        const mB = (b.planchas_necesarias * b.largo_mm) / 1000;
+        return mB - mA;
+      })[0];
     const idPivote = ordenPivote ? Number(ordenPivote.numero_orden) : null;
 
     const redondear50m = (mts) => Math.max(100, Math.round(Number(mts || 0) / 50) * 50);
-    const pool = candidatos.slice(0, 28);
+    const pool = candidatosOrdenados.slice(0, 35);
     const propuestasCrudas = [];
 
     const evaluarCombinacion = (bobina, pistas) => {
@@ -1485,6 +1500,16 @@ router.post('/optimizar', async (req, res) => {
         scoreBruto += Math.min(12, 4 + Math.floor(Math.log2(vecesExacta + 1) * 2));
       } else if (vecesGlobal > 0) {
         scoreBruto += Math.min(6, 2 + Math.floor(Math.log2(vecesGlobal + 1)));
+      }
+
+      const pistaPrioritaria = forzarNum
+        ? pistasConReproceso.find(p => Number(p.numero_orden) === forzarNum)
+        : null;
+      if (pistaPrioritaria) {
+        scoreBruto += 12;
+        if (pistaPrioritaria.cumplimiento_pct >= 95 && pistaPrioritaria.cumplimiento_pct <= 115) {
+          scoreBruto += 10; // Premia cerrar la orden prioritaria al 100% de un tiro
+        }
       }
 
       const scoreIA = Math.max(10, Math.min(99, Math.round(scoreBruto)));
@@ -1580,13 +1605,7 @@ const calcularDiasHastaEntrega = (fechaStr) => {
 // 🧠 Armar Plan Completo en Cascada (Rescate Huérfana + Escalera Semanal + Cierre Fusionado + Cero Seteo + Memoria Procusto)
 router.post('/plan-completo', async (req, res) => {
   try {
-    const {
-      ordenes = [],
-      ordenes_futuras = [],
-      bobinas = [2050, 2150],
-      trim_maximo_pct = 5.5,
-      gramaje_m2 = 420
-    } = req.body;
+    
 
     if (!Array.isArray(ordenes) || ordenes.length === 0) {
       return res.status(400).json({ error: 'Seleccioná al menos 1 orden para armar el plan completo.' });
@@ -1651,7 +1670,13 @@ router.post('/plan-completo', async (req, res) => {
       const activos = saldos.filter(s => s.restante > 0);
       if (activos.length === 0) break;
 
-      const pivote = [...activos].sort((a, b) => (b.restante * b.largo_mm) - (a.restante * a.largo_mm))[0];
+      const idPrioritaria = orden_prioritaria_id ? Number(orden_prioritaria_id) : null;
+   const prioritariaActiva = idPrioritaria
+     ? activos.find(a => a.numero_orden === idPrioritaria) || null
+     : null;
+   const pivote =
+     prioritariaActiva ||
+     [...activos].sort((a, b) => (b.restante * b.largo_mm) - (a.restante * a.largo_mm))[0];
 
       // 🛟 Detectar Órdenes Huérfanas (si quedan solas al final, exceden max(trim_maximo_pct, 7.5%))
       const huerfanasSet = new Set();
@@ -1789,6 +1814,12 @@ router.post('/plan-completo', async (req, res) => {
               }
             }
           }
+
+          const incluyePrioritaria = Boolean(
+         prioritariaActiva && pistas.some(p => p.orden.numero_orden === prioritariaActiva.numero_orden)
+       );
+       if (incluyePrioritaria) score += 150; // ⭐ Prioridad absoluta en Tramo 1 hasta cerrarla
+                 
           if (incluyePivote) score += 10;
           if (fusionaCierre) score += 12;
           if (cierraAlguna > 0) score += 4 * cierraAlguna;
@@ -1950,6 +1981,11 @@ router.post('/plan-completo', async (req, res) => {
                   if (ordFut.dias_entrega !== null) score += Math.max(0, 14 - ordFut.dias_entrega) * 0.5; // Prefiere la fecha más cercana
                   if (vecesProcusto > 0) score += Math.min(8, 2 + Math.floor(Math.log2(vecesProcusto + 1) * 2));
                   if (fusionaCierreFut) score += 10;
+
+                  const incluyePrioritariaFut = Boolean(
+                 prioritariaActiva && ordHoy.numero_orden === prioritariaActiva.numero_orden
+               );
+               if (incluyePrioritariaFut) score += 150;
 
                   if (!mejor || score > mejor.score_orden) {
                     mejor = {
@@ -2824,7 +2860,7 @@ router.post('/entrenamiento/recalcular', async (req, res) => {
 // C) Resumen del Cerebro IA para mostrar en el tablero del Programador
 router.get('/entrenamiento/resumen', async (req, res) => {
   try {
-    const [resStats, resTopClaves, resTopFirmas] = await Promise.all([
+    const [resStats, resTopClaves, resTopFirmas] = await Promise.all([    
       db.query(`
         WITH tramos_agg AS (
           SELECT
