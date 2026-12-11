@@ -11,7 +11,7 @@ const asegurarTablasCorrugadora = async () => {
   try {
     // 1. Formatos / Anchos de bobina disponibles
     await db.query(`
-      CREATE TABLE IF NOT EXISTS public.corrugadora_anchos_bobina (  
+      CREATE TABLE IF NOT EXISTS public.corrugadora_anchos_bobina (
         id SERIAL PRIMARY KEY,
         ancho_mm INTEGER UNIQUE NOT NULL,
         activo BOOLEAN DEFAULT TRUE,
@@ -1605,7 +1605,14 @@ const calcularDiasHastaEntrega = (fechaStr) => {
 // 🧠 Armar Plan Completo en Cascada (Rescate Huérfana + Escalera Semanal + Cierre Fusionado + Cero Seteo + Memoria Procusto)
 router.post('/plan-completo', async (req, res) => {
   try {
-    
+    const {
+      ordenes = [],
+      ordenes_futuras = [],
+      orden_prioritaria_id = null,
+      bobinas = [2050, 2150],
+      trim_maximo_pct = 5.5,
+      gramaje_m2 = 420
+    } = req.body;
 
     if (!Array.isArray(ordenes) || ordenes.length === 0) {
       return res.status(400).json({ error: 'Seleccioná al menos 1 orden para armar el plan completo.' });
@@ -1671,12 +1678,12 @@ router.post('/plan-completo', async (req, res) => {
       if (activos.length === 0) break;
 
       const idPrioritaria = orden_prioritaria_id ? Number(orden_prioritaria_id) : null;
-   const prioritariaActiva = idPrioritaria
-     ? activos.find(a => a.numero_orden === idPrioritaria) || null
-     : null;
-   const pivote =
-     prioritariaActiva ||
-     [...activos].sort((a, b) => (b.restante * b.largo_mm) - (a.restante * a.largo_mm))[0];
+      const prioritariaActiva = idPrioritaria
+        ? activos.find(a => a.numero_orden === idPrioritaria) || null
+        : null;
+      const pivote =
+        prioritariaActiva ||
+        [...activos].sort((a, b) => (b.restante * b.largo_mm) - (a.restante * a.largo_mm))[0];
 
       // 🛟 Detectar Órdenes Huérfanas (si quedan solas al final, exceden max(trim_maximo_pct, 7.5%))
       const huerfanasSet = new Set();
@@ -1816,10 +1823,10 @@ router.post('/plan-completo', async (req, res) => {
           }
 
           const incluyePrioritaria = Boolean(
-         prioritariaActiva && pistas.some(p => p.orden.numero_orden === prioritariaActiva.numero_orden)
-       );
-       if (incluyePrioritaria) score += 150; // ⭐ Prioridad absoluta en Tramo 1 hasta cerrarla
-                 
+            prioritariaActiva && pistas.some(p => p.orden.numero_orden === prioritariaActiva.numero_orden)
+          );
+          if (incluyePrioritaria) score += 150; // ⭐ Prioridad absoluta en Tramo 1 hasta cerrarla
+
           if (incluyePivote) score += 10;
           if (fusionaCierre) score += 12;
           if (cierraAlguna > 0) score += 4 * cierraAlguna;
@@ -1854,6 +1861,7 @@ router.post('/plan-completo', async (req, res) => {
               requiere_reproceso_manual: salidasTot > 5,
               fusiona_cierre: fusionaCierre,
               incluye_orden_pivote: incluyePivote,
+              incluye_prioritaria: incluyePrioritaria,
               pistas: pistasTramo
             };
           }
@@ -1983,9 +1991,9 @@ router.post('/plan-completo', async (req, res) => {
                   if (fusionaCierreFut) score += 10;
 
                   const incluyePrioritariaFut = Boolean(
-                 prioritariaActiva && ordHoy.numero_orden === prioritariaActiva.numero_orden
-               );
-               if (incluyePrioritariaFut) score += 150;
+                    prioritariaActiva && ordHoy.numero_orden === prioritariaActiva.numero_orden
+                  );
+                  if (incluyePrioritariaFut) score += 150;
 
                   if (!mejor || score > mejor.score_orden) {
                     mejor = {
@@ -2011,6 +2019,7 @@ router.post('/plan-completo', async (req, res) => {
                       requiere_reproceso_manual: salidasTot > 5,
                       fusiona_cierre: fusionaCierreFut,
                       incluye_orden_pivote: ordHoy.numero_orden === pivote.numero_orden,
+                      incluye_prioritaria: incluyePrioritariaFut,
                       pistas: pistasTramo
                     };
                   }
@@ -2860,7 +2869,7 @@ router.post('/entrenamiento/recalcular', async (req, res) => {
 // C) Resumen del Cerebro IA para mostrar en el tablero del Programador
 router.get('/entrenamiento/resumen', async (req, res) => {
   try {
-    const [resStats, resTopClaves, resTopFirmas] = await Promise.all([    
+    const [resStats, resTopClaves, resTopFirmas] = await Promise.all([
       db.query(`
         WITH tramos_agg AS (
           SELECT
