@@ -1636,12 +1636,12 @@ router.post('/plan-completo', async (req, res) => {
     const redondear50Arriba = (m) => Math.max(50, Math.ceil(m / 50) * 50);
 
     const mapearSaldo = (o, esAdelanto = false) => {
+      const planchas = Math.max(1, Number(o.planchas_necesarias || o.pendiente || o.cantidad_pendiente || 0));
+      const cajas = Math.max(1, Number(o.cantidad_cajas || o.cajas || planchas));
       const demasiaFija = Math.max(0, Number(demasia_planchas) || 0);
       const metaPlanchas = planchas + demasiaFija;
       const topePct = getTopeSobreproduccion(cajas);
       const topePlanchasMax = Math.round(planchas * (topePct / 100)) + demasiaFija;
-      const planchas = Math.max(1, Number(o.planchas_necesarias || o.pendiente || o.cantidad_pendiente || 0));
-      const cajas = Math.max(1, Number(o.cantidad_cajas || o.cajas || planchas));
       const dias = calcularDiasHastaEntrega(o.fecha_entrega);
       let nivelHorizonte = 0; // 0 = hoy (tildado), 1 = Vencida/Esta Sem. (<=7d), 2 = Sem. Próxima (8..14d), 3 = 3ra Sem. (15..21d)
       if (esAdelanto) {
@@ -1662,7 +1662,7 @@ router.post('/plan-completo', async (req, res) => {
         tope_planchas_max: topePlanchasMax,
         restante: metaPlanchas,
         producido: 0,
-        tope_pct: getTopeSobreproduccion(cajas),
+        tope_pct: topePct,
         es_adelanto: esAdelanto,
         dias_entrega: dias,
         nivel_horizonte: nivelHorizonte
